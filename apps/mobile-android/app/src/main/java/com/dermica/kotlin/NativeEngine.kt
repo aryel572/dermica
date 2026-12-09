@@ -42,14 +42,59 @@ private val HISTORY = stringPreferencesKey("history")
 private val SURVEY_DONE = stringPreferencesKey("survey_completed")
 private val SURVEY_PENDING = stringPreferencesKey("survey_pending")
 
+/**
+ * Describe la versión publicada del artefacto ONNX disponible para descarga.
+ * El tamaño y el hash pueden ser nulos cuando el catálogo remoto no los aporta,
+ * en cuyo caso el gestor no puede aplicar esas verificaciones opcionales.
+ */
 data class ModelRelease(val version: String, val path: String, val size: Long?, val sha256: String?)
+/**
+ * Conserva la referencia local y la identidad verificada del modelo instalado.
+ * La ruta apunta al almacenamiento privado de la aplicación; el tamaño y hash
+ * se usan para detectar archivos incompletos o alterados al consultar la instalación.
+ */
 data class InstalledModel(val version: String, val path: String, val sha256: String, val size: Long)
+/**
+ * Agrupa la clasificación producida por la inferencia y sus probabilidades.
+ * `verdict` usa las etiquetas BCC/NO_BCC; la confianza y ambas probabilidades
+ * derivan de la salida softmax, y no representan una certeza clínica.
+ */
 data class Prediction(val verdict: String, val confidence: Double, val bcc: Double, val noBcc: Double)
-data class SubsetImage(val id: String, val name: String, val uri: String, val modelDiagnosis: String?, val officialDiagnosis: String?, val error: String? = null, val rawProbability: Double? = null)
+/**
+ * Representa una imagen de un subconjunto junto a predicción y juicios.
+ * Los campos opcionales expresan falta de salida, etiqueta o error de proceso;
+ * el identificador y URI se conservan para enlazar la imagen con historial/caché.
+ */
+data class SubsetImage(val id: String, val name: String, val uri: String, val modelDiagnosis: String?, val officialDiagnosis: String?, val error: String? = null, val rawProbability: Double? = null, val noBccProbability: Double? = null)
+/**
+ * Reúne los conteos de confusión y métricas mostrados para una validación.
+ * `ta` y `peo` son porcentajes, mientras que `nfs` es el conteo de falsos
+ * positivos; sus denominadores se calculan en la lógica de subconjuntos.
+ */
 data class SubsetMetrics(val tp: Int, val tn: Int, val fp: Int, val fn: Int, val ta: Double, val nfs: Int, val peo: Double)
-data class RemoteSubset(val id: String, val imageCount: Int, val status: String)
+/**
+ * Elemento de catálogo remoto con cantidad, estado y grupo al que pertenece.
+ * El grupo se añade a partir de la ruta consultada, pues cada catálogo se
+ * solicita por separado al Worker.
+ */
+data class RemoteSubset(val id: String, val imageCount: Int, val status: String, val group: String)
+/**
+ * Metadatos remotos de una imagen individual descargable dentro del catálogo.
+ * El nombre identifica la etiqueta usada para emparejar selecciones y la URL
+ * permite obtener bytes mediante el Worker.
+ */
 data class RemoteSubsetImage(val name: String, val downloadUrl: String)
+/**
+ * Manifiesto de un subconjunto y su secuencia de imágenes.
+ * La identidad se contrasta con la solicitada antes de construir este valor,
+ * evitando continuar con una respuesta remota de identificador distinto.
+ */
 data class RemoteSubsetManifest(val id: String, val images: List<RemoteSubsetImage>)
+/**
+ * Resultado HTTP interpretado del envío de una validación remota.
+ * Se conserva el código para distinguir éxito, conflicto y errores funcionales;
+ * detalle y métricas son opcionales porque la respuesta puede no incluirlos.
+ */
 data class SubsetValidationResponse(val status: Int, val detail: String?, val metrics: SubsetMetrics?)
 
 /**
@@ -121,14 +166,15 @@ object NativeEngine {
      * Requiere respuesta exitosa y JSON array; entradas incompletas hacen fallar
      * la lectura en lugar de producir elementos parcialmente válidos.
      */
-    fun subsets(): List<RemoteSubset> {
-        val request = Request.Builder().url("$SERVER/subsets").get().build()
+    fun subsets(group: String): List<RemoteSubset> {
+        require(group == "EXPERIMENTAL" || group == "CONTROL")
+        val request = Request.Builder().url("$SERVER/subsets/$group").get().build()
         http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) error("Error del servidor (${response.code}).")
             val array = org.json.JSONArray(response.body?.string() ?: error("Respuesta vacía del servidor."))
             return (0 until array.length()).map { i ->
                 val item = array.getJSONObject(i)
-                RemoteSubset(item.getString("id"), item.optInt("imageCount"), item.getString("status"))
+                RemoteSubset(item.getString("id"), item.optInt("imageCount"), item.getString("status"), group)
             }
         }
     }
@@ -138,9 +184,10 @@ object NativeEngine {
      * Codifica el identificador en URL, exige lista de imágenes y propaga
      * errores HTTP o de estructura.
      */
-    fun subset(id: String): RemoteSubsetManifest {
+    fun subset(group: String, id: String): RemoteSubsetManifest {
+        require(group == "EXPERIMENTAL" || group == "CONTROL")
         val encoded = java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")
-        val request = Request.Builder().url("$SERVER/subsets/$encoded").get().build()
+        val request = Request.Builder().url("$SERVER/subsets/$group/$encoded").get().build()
         http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) error("No se pudo cargar $id (${response.code}).")
             val json = JSONObject(response.body?.string() ?: error("Respuesta vacía del servidor."))
@@ -189,7 +236,8 @@ object NativeEngine {
      * códigos HTTP en excepción funcional, para que el llamador gestione 409,
      * 400 y otros estados. Errores de conexión sí se propagan.
      */
-    fun submitSubsetValidation(id: String, selections: Map<String, String>, appVersion: String, consentVersion: String): SubsetValidationResponse {
+    fun submitSubsetValidation(group: String, id: String, selections: Map<String, String>, appVersion: String, consentVersion: String): SubsetValidationResponse {
+        require(group == "EXPERIMENTAL" || group == "CONTROL")
         val encoded = java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")
         val selectionJson = JSONObject().apply { selections.forEach { (name, diagnosis) -> put(name, diagnosis) } }
         val payload = JSONObject()
@@ -198,7 +246,7 @@ object NativeEngine {
             .put("consentVersion", consentVersion)
             .toString()
             .toRequestBody("application/json; charset=utf-8".toMediaType())
-        val request = Request.Builder().url("$SERVER/subsets/$encoded/validations").post(payload).build()
+        val request = Request.Builder().url("$SERVER/subsets/$group/$encoded/validations").post(payload).build()
         http.newCall(request).execute().use { response ->
             val json = runCatching { JSONObject(response.body?.string() ?: "{}") }.getOrDefault(JSONObject())
             val raw = json.optJSONObject("metrics")
@@ -378,7 +426,7 @@ object NativeEngine {
      * selección y devuelve el ID temporal. Las imágenes se guardan en el evento
      * y el historial previo conserva su orden después del nuevo elemento.
      */
-    suspend fun createPendingSubset(context: Context, folderLabel: String, images: List<SubsetImage>, subsetId: String? = null): Long {
+    suspend fun createPendingSubset(context: Context, folderLabel: String, images: List<SubsetImage>, subsetId: String? = null, group: String? = null): Long {
         val id = System.currentTimeMillis()
         val now = id
         val imageArray = org.json.JSONArray()
@@ -386,14 +434,16 @@ object NativeEngine {
             imageArray.put(JSONObject().put("id", image.id).put("name", image.name).put("uri", image.uri)
                 .put("modelDiagnosis", image.modelDiagnosis ?: JSONObject.NULL)
                 .put("rawProbability", image.rawProbability ?: JSONObject.NULL)
+                .put("noBccProbability", image.noBccProbability ?: JSONObject.NULL)
                 .put("officialDiagnosis", image.officialDiagnosis ?: JSONObject.NULL)
                 .put("doctorDiagnosis", JSONObject.NULL).put("error", image.error ?: JSONObject.NULL))
         }
         val event = JSONObject().put("kind", "subset").put("id", id).put("createdAt", now)
             .put("folderLabel", folderLabel).put("status", "PENDING").put("images", imageArray)
-            .put("imageCount", images.size).put("excludedCount", images.count { it.officialDiagnosis == null })
-            .put("modelFailures", images.count { it.modelDiagnosis == null })
+            .put("imageCount", images.size).put("excludedCount", if (subsetId != null) 0 else images.count { it.officialDiagnosis == null })
+            .put("modelFailures", if (group == "CONTROL") 0 else images.count { it.modelDiagnosis == null })
         if (subsetId != null) event.put("subsetId", subsetId)
+        if (group != null) event.put("group", group)
         context.engineStore.edit { prefs ->
             val old = org.json.JSONArray(prefs[HISTORY] ?: "[]")
             val next = org.json.JSONArray().put(event)
@@ -460,7 +510,7 @@ object NativeEngine {
      * matriz; el resultado se devuelve además de guardarse.
      */
     suspend fun validatePendingSubset(context: Context, historyId: Long): SubsetMetrics {
-        require(canValidateSubset(context, historyId)) { "Selecciona el diagnóstico del doctor para todas las imágenes." }
+        require(canValidateSubset(context, historyId)) { "Selecciona el diagnóstico del médico para todas las imágenes." }
         var metrics = SubsetMetrics(0, 0, 0, 0, 0.0, 0, 0.0)
         mutateSubset(context, historyId) { event ->
             val images = event.getJSONArray("images")
@@ -546,7 +596,7 @@ object NativeEngine {
      * la sesión anterior permanece abierta.
      */
     @Synchronized fun load(path: String) {
-        val options = OrtSession.SessionOptions().apply { setIntraOpNumThreads(2); setInterOpNumThreads(1) }
+        val options = OrtSession.SessionOptions().apply { setIntraOpNumThreads(1); setInterOpNumThreads(1) }
         val created = env.createSession(path, options)
         session?.close()
         session = created
@@ -565,15 +615,16 @@ object NativeEngine {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         require(bounds.outWidth > 0 && bounds.outHeight > 0) { "La imagen no pudo decodificarse." }
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= 448 && bounds.outHeight / (sample * 2) >= 448) sample *= 2
         val bitmap = context.contentResolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888 })
+            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 })
         } ?: error("No se pudo abrir o decodificar la imagen.")
         val scaled = Bitmap.createScaledBitmap(bitmap, 224, 224, true)
         if (scaled !== bitmap) bitmap.recycle()
         try {
             val input = packImage(scaled)
+            val inputCheck = input.duplicate().order(input.order())
+            val firstHalves = (0 until 8).joinToString(",") { inputCheck.getShort(it * 2).toUShort().toString(16) }
+            Log.i("DermicaONNX", "image=${uri.lastPathSegment} etapa=input bytes=${input.remaining()} fp16=$firstHalves")
             val name = current.inputNames.firstOrNull() ?: "input"
             OnnxTensor.createTensor(env, input, longArrayOf(1, 3, 224, 224), OnnxJavaType.FLOAT16).use { tensor ->
                 current.run(mapOf(name to tensor)).use { result ->
@@ -587,7 +638,7 @@ object NativeEngine {
                     val e1 = kotlin.math.exp((second - max).toDouble())
                     val bcc = e0 / (e0 + e1)
                     Log.i("DermicaONNX", "image=${uri.lastPathSegment} logitBCC=$first logitNoBCC=$second pBCC=$bcc")
-                    return Prediction(if (bcc >= .91) "BCC" else "NO_BCC", bcc, bcc, 1-bcc)
+                    return Prediction(if (bcc >= .91) "BCC" else "NO_BCC", bcc, bcc, e1 / (e0 + e1))
                 }
             }
         } catch (e: Exception) {
@@ -621,6 +672,11 @@ object NativeEngine {
 
 }
 
+/**
+ * Contiene conversión de punto flotante de 32 a 16 bits usada al preparar
+ * entradas de ONNX. Mantiene la representación binary16 como Short para
+ * escribir los bits directamente en un ByteBuffer nativo.
+ */
 object HalfPrecision {
     /**
      * Convierte Float IEEE 754 a palabra binary16 con redondeo de mantisa.

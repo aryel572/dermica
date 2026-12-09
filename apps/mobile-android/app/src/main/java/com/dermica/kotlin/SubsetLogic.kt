@@ -7,7 +7,18 @@ package com.dermica.kotlin
  * según el campo: una referencia nula excluye la imagen de métricas; el modelo
  * nulo no impide calcular el acuerdo profesional.
  */
+/**
+ * Proporciona a los cálculos puros las tres etiquetas posibles de una imagen.
+ * `official` puede ser nula para excluir el caso de métricas, `doctor` expresa
+ * la selección que se compara con referencia y `model` queda disponible para
+ * contexto, aunque las métricas de acuerdo profesional no la utilizan.
+ */
 data class MetricImage(val official: String?, val doctor: String?, val model: String?)
+/**
+ * Encapsula reglas deterministas compartidas por el cliente y sus pruebas.
+ * No accede a Android, red o almacenamiento; valida entradas y produce
+ * etiquetas, métricas y puntuaciones a partir de los valores recibidos.
+ */
 object SubsetLogic {
     /**
      * Exige al menos una imagen y una etiqueta BCC/NO_BCC para cada una y crea el mapa para API.
@@ -23,16 +34,21 @@ object SubsetLogic {
     }
 
     /**
-     * Describe la clase predicha con su probabilidad derivada desde probabilidad BCC.
-     * Un valor inválido, ausente o fuera del intervalo devuelve el texto de falta
-     * de salida. En No-BCC se usa el complemento y el formato decimal es estable
-     * para cualquier configuración regional del dispositivo.
+     * Muestra la clase de mayor probabilidad (argmax) con su probabilidad
+     * directa del softmax, sin aplicar complementos salvo en registros antiguos
+     * sin esa probabilidad almacenada. Un valor inválido, ausente o fuera del
+     * intervalo devuelve el texto de falta de salida y el formato decimal es
+     * estable para cualquier configuración regional del dispositivo.
      */
-    fun probableDiagnosisText(diagnosis: String?, rawProbability: Double?): String {
+    fun probableDiagnosisText(diagnosis: String?, rawProbability: Double?, noBccProbability: Double? = null): String {
         if ((diagnosis != "BCC" && diagnosis != "NO_BCC") || rawProbability == null ||
             !rawProbability.isFinite() || rawProbability !in 0.0..1.0) return "Sin salida de la IA"
-        val probability = if (diagnosis == "BCC") rawProbability else 1.0 - rawProbability
-        return "Es probable que sea ${if (diagnosis == "BCC") "BCC" else "No-BCC"} en un ${String.format(java.util.Locale.ROOT, "%.1f", probability * 100)} %"
+        val noBcc = noBccProbability ?: (1.0 - rawProbability)
+        return if (rawProbability >= noBcc) {
+            "Es probable que sí se trate de carcinoma basocelular (${String.format(java.util.Locale.ROOT, "%.1f", rawProbability * 100)} %)"
+        } else {
+            "Es probable que no se trate de carcinoma basocelular (${String.format(java.util.Locale.ROOT, "%.1f", noBcc * 100)} %)"
+        }
     }
 
     /**
@@ -48,6 +64,17 @@ object SubsetLogic {
      */
     fun catalogLabel(status: String, inHistory: Boolean): String =
         if (status == "VALIDATED") "Validado" else if (inHistory) "En tu historial" else "Disponible"
+
+    /**
+     * Nombre visible de un subconjunto a partir de su identificador remoto.
+     * Conserva el id interno (`subset_001`) para API, D1 y ground truth, pero
+     * la interfaz muestra "Subconjunto 1"; un id que no siga ese patrón se
+     * devuelve tal cual para no perder información.
+     */
+    fun displayName(id: String): String {
+        val number = Regex("^subset_(\\d+)$").find(id.trim())?.groupValues?.get(1)?.toIntOrNull()
+        return if (number != null) "Subconjunto $number" else id
+    }
     /**
      * Decide si el subconjunto tiene selección suficiente para validarse.
      * Requiere lista no vacía; imágenes sin referencia oficial no requieren juicio,

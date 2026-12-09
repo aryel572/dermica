@@ -4,6 +4,11 @@ package com.dermica.kotlin
 import org.junit.Assert.*
 import org.junit.Test
 
+/**
+ * Agrupa pruebas unitarias de las reglas deterministas usadas por la aplicación.
+ * Cada caso verifica resultados y límites observables de las funciones puras,
+ * sin depender de red, almacenamiento Android, modelo ni datos clínicos externos.
+ */
 class SubsetLogicTest {
     /**
      * Comprueba matriz y métricas al comparar los juicios del doctor con referencia oficial.
@@ -56,10 +61,10 @@ class SubsetLogicTest {
      * probabilidades no finitas.
      */
     @Test fun probableDiagnosisUsesProbabilityOfDisplayedClass() {
-        assertEquals("Es probable que sea BCC en un 80.0 %",
+        assertEquals("Es probable que sí se trate de carcinoma basocelular (80.0 %)",
             SubsetLogic.probableDiagnosisText("BCC", .8))
-        assertEquals("Es probable que sea No-BCC en un 80.0 %",
-            SubsetLogic.probableDiagnosisText("NO_BCC", .2))
+        assertEquals("Es probable que no se trate de carcinoma basocelular (80.0 %)",
+            SubsetLogic.probableDiagnosisText("NO_BCC", .2, .8))
         assertEquals("Sin salida de la IA", SubsetLogic.probableDiagnosisText(null, .2))
         assertEquals("Sin salida de la IA", SubsetLogic.probableDiagnosisText("BCC", Double.NaN))
     }
