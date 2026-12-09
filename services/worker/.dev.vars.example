@@ -1,0 +1,4 @@
+# Copia a .dev.vars para desarrollo local (nunca commitear el real)
+HF_TOKEN=
+HF_REPO_ID=aryel572/repo-models
+HF_BRANCH=main

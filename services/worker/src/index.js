@@ -1,0 +1,720 @@
+
+
+
+
+
+
+
+
+
+
+const DEFAULT_MOBILE_PREFIX = "mobile";
+const DOWNLOADABLE = new Set([".onnx", ".json"]);
+const PRIMARY_PRIORITY = { ".onnx": 1 };
+const CHECKPOINT_RE = /^epoch\d+\.pt$/i;
+const TREE_CACHE_TTL = 300;
+const startedAt = performance.now();
+
+/**
+ * Obtiene y normaliza el prefijo remoto bajo el que el Worker busca modelos móviles.
+ * Acepta la configuración `HF_MOBILE_PREFIX`, elimina barras iniciales/finales
+ * y usa `mobile` cuando el valor está vacío o no se proporciona. El prefijo así
+ * calculado se reutiliza para restringir catálogo, versiones y descargas.
+ */
+function mobilePrefix(env = {}) {
+
+  const raw = String(env.HF_MOBILE_PREFIX || DEFAULT_MOBILE_PREFIX).replace(/^\/+|\/+$/g, "");
+  return raw || DEFAULT_MOBILE_PREFIX;
+}
+
+/**
+ * Comprueba si una ruta corresponde exactamente al prefijo o a un descendiente.
+ * No normaliza la entrada: distingue prefijos con componentes, por lo que
+ * `mobile-old/x` no se confunde con `mobile/x`. Devuelve falso para valores que
+ * no son cadenas.
+ */
+function isMobilePath(path, prefix = DEFAULT_MOBILE_PREFIX) {
+  return typeof path === "string" && (path === prefix || path.startsWith(`${prefix}/`));
+}
+
+/**
+ * Deriva la versión a partir del primer directorio bajo el prefijo móvil.
+ * Los artefactos ubicados directamente en la raíz se agrupan como `root`.
+ * Acepta rutas fuera del prefijo sin rechazarlas, tomando la ruta recibida
+ * como relativa; el filtrado de seguridad se realiza por separado.
+ */
+export function versionOf(path, prefix = DEFAULT_MOBILE_PREFIX) {
+
+  const rel = isMobilePath(path, prefix) ? path.slice(prefix.length + 1) : path;
+  const parts = rel.split("/").filter(Boolean);
+  return parts.length > 1 ? parts[0] : "root";
+}
+
+/**
+ * Extrae la extensión final en minúsculas, o una cadena vacía si no hay punto.
+ * Se usa para filtrar los formatos descargables y priorizar artefactos. No
+ * interpreta puntos que pertenezcan a directorios, pues busca en la ruta entera.
+ */
+function extOf(path) {
+  const i = path.lastIndexOf(".");
+  return i >= 0 ? path.slice(i).toLowerCase() : "";
+}
+
+/**
+ * Devuelve el último componente de una ruta separada por barras.
+ * Si la ruta termina en barra, el resultado vacío se sustituye por la propia
+ * entrada; se usa tanto para nombres de archivo como para excluir checkpoints.
+ */
+function baseName(path) {
+  return path.split("/").pop() || path;
+}
+
+/**
+ * Codifica cada componente de una ruta conservando sus separadores.
+ * La codificación independiente evita que caracteres reservados de un nombre
+ * alteren la estructura de la URL, sin convertir las barras de directorio en
+ * parte del nombre de un único segmento.
+ */
+function encodePath(path) {
+  return path.split("/").map(encodeURIComponent).join("/");
+}
+
+/**
+ * Decodifica una ruta recibida y conserva literalmente la entrada malformada.
+ * Esta tolerancia permite que la validación posterior responda con un error de
+ * recurso no encontrado en lugar de interrumpir la petición por una secuencia
+ * porcentual inválida.
+ */
+function decodePath(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Construye una respuesta JSON con CORS abierto y estado configurable.
+ * Serializa el valor recibido y fija `Content-Type`; cualquier fallo de
+ * serialización se propaga al controlador envolvente.
+ */
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+  });
+}
+
+/**
+ * Genera una respuesta de versión más reciente con caché breve solo al éxito.
+ * Los errores conservan la política de la respuesta JSON base sin el encabezado
+ * de caché añadido.
+ */
+function latestResponse(data, status = 200) {
+  const response = jsonResponse(data, status);
+  if (status === 200) response.headers.set("Cache-Control", "public, max-age=60");
+  return response;
+}
+
+/**
+ * Convierte una fecha parseable a milisegundos y representa valores inválidos con null.
+ * Permite ordenar versiones con fechas heterogéneas; los valores vacíos y los
+ * textos no reconocidos no reciben una fecha artificial.
+ */
+function dateKey(value) {
+  if (!value) return null;
+  const t = Date.parse(value);
+  return Number.isNaN(t) ? null : t;
+}
+
+/**
+ * Compara lexicográficamente dos tuplas del mismo orden de prioridad.
+ * Devuelve -1, 0 o 1 al primer componente distinto; si todos coinciden,
+ * devuelve cero. La función no comprueba longitudes ni tipos comparables,
+ * que deben mantenerse consistentes por quien construye las claves.
+ */
+function compareTuples(a, b) {
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] < b[i]) return -1;
+    if (a[i] > b[i]) return 1;
+  }
+  return 0;
+}
+
+/**
+ * Valida que una ruta segura aparezca literalmente en el catálogo permitido.
+ * Rechaza ruta vacía/absoluta, barras invertidas, segmentos vacíos, punto y
+ * punto-parent, exige el prefijo móvil y una coincidencia exacta. Así, una ruta
+ * codificada o una variante no enumerada no habilita descargas arbitrarias.
+ */
+export function isListedPath(path, files, prefix = DEFAULT_MOBILE_PREFIX) {
+
+  if (!path || path.startsWith("/") || path.includes("\\")) return false;
+  const parts = path.split("/");
+  if (parts.some((p) => p === "" || p === "." || p === "..")) return false;
+
+
+  if (!isMobilePath(path, prefix)) return false;
+  return files.some((item) => item.path === path);
+}
+
+/**
+ * Agrupa artefactos por versión y selecciona un ONNX primario determinista.
+ * Solo considera rutas dentro del prefijo y archivos con extensión de prioridad;
+ * excluye checkpoints epoch*.pt, lista los ficheros ordenados por ruta y ordena
+ * versiones por fecha disponible, nombre y desempate estable. Devuelve como
+ * máximo `limit` grupos; versiones sin artefacto primario no aparecen.
+ */
+export function buildVersions(files, limit = 5, prefix = DEFAULT_MOBILE_PREFIX) {
+
+  const groups = new Map();
+  for (const item of files) {
+    if (!isMobilePath(item.path, prefix)) continue;
+    const version = versionOf(item.path, prefix);
+    if (!groups.has(version)) groups.set(version, []);
+    groups.get(version).push(item);
+  }
+
+  const versions = [];
+  for (const [version, entries] of groups) {
+    const artifacts = entries.filter(
+      (item) =>
+        PRIMARY_PRIORITY[extOf(item.path)] !== undefined &&
+        !CHECKPOINT_RE.test(baseName(item.path)),
+    );
+    if (!artifacts.length) continue;
+
+    const primaryKey = (item) => [
+      PRIMARY_PRIORITY[extOf(item.path)] || 0,
+      item.size_bytes ?? -1,
+      dateKey(item.updated_at) ?? 0,
+      item.path,
+    ];
+    const primary = artifacts.reduce((best, item) =>
+      compareTuples(primaryKey(item), primaryKey(best)) > 0 ? item : best,
+    );
+
+    const dates = entries.map((item) => dateKey(item.updated_at)).filter((v) => v !== null);
+    const latestDate = dates.length ? Math.max(...dates) : null;
+    const dated = entries.filter((item) => dateKey(item.updated_at) !== null);
+    const updatedAt = dated.length
+      ? dated.reduce((best, item) =>
+          dateKey(item.updated_at) > dateKey(best.updated_at) ? item : best,
+        ).updated_at
+      : null;
+
+    const pick = (item) => ({
+      path: item.path,
+      size_bytes: item.size_bytes ?? null,
+      download_url: item.download_url,
+    });
+    versions.push({
+      version,
+      updated_at: updatedAt,
+      _sort: [
+        latestDate !== null ? 1 : 0,
+        latestDate !== null ? latestDate : version,
+        version,
+      ],
+      files: [...entries].sort((a, b) => a.path.localeCompare(b.path)).map(pick),
+      primary: pick(primary),
+    });
+  }
+
+  versions.sort((a, b) => compareTuples(b._sort, a._sort));
+  for (const item of versions) delete item._sort;
+  return versions.slice(0, limit);
+}
+
+/**
+ * Obtiene el identificador del repositorio de modelos o el valor operativo predeterminado.
+ * No valida la sintaxis del repositorio; el valor se codifica al construir las
+ * URLs de Hugging Face.
+ */
+function repoOf(env) {
+  return env.HF_REPO_ID || "aryel572/repo-models";
+}
+
+/**
+ * Selecciona la rama de modelos configurada y, si falta, usa `main`.
+ * La rama se trata como segmento URL codificable y no como ruta arbitraria.
+ */
+function branchOf(env) {
+  return env.HF_BRANCH || "main";
+}
+
+/**
+ * Obtiene el repositorio de conjuntos de datos de subconjuntos o su valor por defecto.
+ * La función centraliza el destino usado tanto para enumerar como descargar.
+ */
+function subsetsRepoOf(env) {
+  return env.HF_SUBSETS_REPO_ID || "aryel572/dermica-subconjuntos";
+}
+
+/**
+ * Elige primero el token específico de subconjuntos y luego el token general.
+ * Devuelve un valor falsy si ambos faltan; los llamadores omiten entonces la
+ * cabecera Authorization y dependen de que el recurso sea público.
+ */
+function subsetsTokenOf(env) {
+  return env.HF_SUBSETS_TOKEN || env.HF_TOKEN;
+}
+
+/**
+ * Recupera el árbol remoto y conserva solo imágenes JPG y manifiestos permitidos.
+ * Añade autorización opcional, falla ante respuestas HTTP no exitosas y filtra
+ * estrictamente rutas bajo `subsets/subset_NNN`. Un repositorio sin archivos
+ * coincidentes produce una lista vacía.
+ */
+async function subsetTree(env) {
+  const headers = {};
+  if (subsetsTokenOf(env)) headers.Authorization = `Bearer ${subsetsTokenOf(env)}`;
+  const url = `https://huggingface.co/api/datasets/${encodePath(subsetsRepoOf(env))}/tree/${encodeURIComponent(env.HF_SUBSETS_BRANCH || "main")}/subsets?recursive=true`;
+  const res = await fetch(url, { headers });
+  if (!res.ok) throw new Error(`HF subsets tree ${res.status}`);
+  return (await res.json()).filter((x) => x.type === "file" && /^subsets\/subset_\d{3}\/(?:[^/]+\.jpg|validacion\.json)$/i.test(x.path));
+}
+
+/**
+ * Lee de D1 la única fila de validación correspondiente a un identificador.
+ * La consulta parametrizada evita interpolar `id` como SQL y devuelve null si
+ * no hay registro.
+ */
+function subsetRow(db, id) {
+  return db.prepare("SELECT subset_id, tp, tn, fp, fn, ta, nfs, peo, validated_at FROM subset_validations WHERE subset_id = ?").bind(id).first();
+}
+
+/**
+ * Proyecta una fila almacenada a los conteos y métricas que expone la API.
+ * Omite datos administrativos como fecha y versiones para conservar una
+ * respuesta pública compacta.
+ */
+function subsetMetrics(row) {
+  return { tp: row.tp, tn: row.tn, fp: row.fp, fn: row.fn, ta: row.ta, nfs: row.nfs, peo: row.peo };
+}
+
+/**
+ * Descarga y decodifica como JSON un archivo del dataset remoto de subconjuntos.
+ * Usa token opcional, codifica cada parte de la ruta y sigue redirecciones.
+ * Una respuesta HTTP fallida genera un error que el llamador decide gestionar.
+ */
+async function subsetJson(env, path) {
+  const headers = {};
+  if (subsetsTokenOf(env)) headers.Authorization = `Bearer ${subsetsTokenOf(env)}`;
+  const url = `https://huggingface.co/datasets/${encodePath(subsetsRepoOf(env))}/resolve/${encodeURIComponent(env.HF_SUBSETS_BRANCH || "main")}/${encodePath(path)}`;
+  const res = await fetch(url, { headers, redirect: "follow" });
+  if (!res.ok) throw new Error(`HF subsets file ${res.status}`);
+  return res.json();
+}
+
+/**
+ * Atiende catálogo, detalle, descarga y envío de validaciones de subconjuntos.
+ * Para escrituras valida cuerpo, cobertura exacta de imágenes y verdad oficial,
+ * calcula matriz de confusión, inserta una sola validación en D1 y luego intenta
+ * publicar el resultado en Hugging Face. Devuelve null para rutas no reconocidas
+ * dentro del espacio de nombres. El guardado remoto público es best-effort; el
+ * registro en D1 es la fuente que gobierna conflictos y respuestas posteriores.
+ */
+async function handleSubsets(request, env, ctx, pathname) {
+  const file = /^\/subsets\/(subset_\d{3})\/files\/([^/]+)$/.exec(pathname);
+  const detail = /^\/subsets\/(subset_\d{3})$/.exec(pathname);
+  if (request.method === "POST" && /^\/subsets\/subset_\d{3}\/validations$/.test(pathname)) {
+
+    const id = pathname.split("/")[2];
+    if (!env.SURVEY_DB) return jsonResponse({ detail: "subset storage not configured" }, 503);
+    const prior = await subsetRow(env.SURVEY_DB, id);
+    if (prior) return jsonResponse({ detail: "already_validated", metrics: subsetMetrics(prior) }, 409);
+    let body;
+    try { body = await request.json(); } catch { return jsonResponse({ detail: "invalid json" }, 400); }
+    const images = (await subsetTree(env)).filter((x) => x.path.startsWith(`subsets/${id}/`));
+    if (!images.length) return jsonResponse({ detail: "subset not found" }, 404);
+    const selections = body?.selections;
+    const imageNames = images.map((x) => baseName(x.path));
+    if (!selections || typeof selections !== "object" || Array.isArray(selections) ||
+        Object.keys(selections).length !== imageNames.length ||
+        imageNames.some((name) => !Object.hasOwn(selections, name) || !["BCC", "NO_BCC"].includes(selections[name])) ||
+        Object.keys(selections).some((name) => !imageNames.includes(name))) {
+      return jsonResponse({ detail: "selections must exactly match subset images" }, 400);
+    }
+    const truth = await subsetJson(env, `private/ground_truth/${id}.json`);
+    const names = images.map((x) => baseName(x.path)).filter((name) => Object.hasOwn(truth, name));
+    if (!selections || typeof selections !== "object" || Array.isArray(selections) ||
+        Object.keys(selections).length !== names.length ||
+        names.some((name) => !Object.hasOwn(selections, name) || !["BCC", "NO_BCC"].includes(selections[name])) ||
+        Object.keys(selections).some((name) => !names.includes(name))) {
+      return jsonResponse({ detail: "selections must exactly match official images" }, 400);
+    }
+    let tp = 0, tn = 0, fp = 0, fn = 0;
+    for (const name of names) {
+      const actual = truth[name] === "BCC";
+      const predicted = selections[name] === "BCC";
+      if (actual && predicted) tp++;
+      else if (actual) fn++;
+      else if (predicted) fp++;
+      else tn++;
+    }
+    const total = names.length;
+
+    const metrics = { tp, tn, fp, fn, ta: 100 * (tp + tn) / total, nfs: fp, peo: tp + fn ? 100 * fn / (tp + fn) : 0 };
+    const validatedAt = new Date().toISOString();
+    try {
+      await env.SURVEY_DB.prepare("INSERT INTO subset_validations (subset_id,tp,tn,fp,fn,ta,nfs,peo,validated_at,app_version,consent_version) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(id, tp, tn, fp, fn, metrics.ta, metrics.nfs, metrics.peo, validatedAt, body.appVersion ?? null, body.consentVersion ?? null).run();
+    } catch {
+      const winner = await subsetRow(env.SURVEY_DB, id);
+      if (winner) return jsonResponse({ detail: "already_validated", metrics: subsetMetrics(winner) }, 409);
+      throw new Error("subset validation insert failed");
+    }
+    const validation = { subsetId: id, status: "VALIDADO", metrics, validatedAt, appVersion: body.appVersion ?? null, consentVersion: body.consentVersion ?? null };
+    try {
+      const token = subsetsTokenOf(env);
+      const repo = subsetsRepoOf(env);
+      await fetch(`https://huggingface.co/api/datasets/${encodePath(repo)}/commit/${encodeURIComponent(env.HF_SUBSETS_BRANCH || "main")}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ summary: `Validacion ${id}`, operations: [{ operation: "addOrUpdate", path: `subsets/${id}/validacion.json`, content: btoa(unescape(encodeURIComponent(JSON.stringify(validation)))) }] }),
+      });
+    } catch {  }
+    return jsonResponse({ subsetId: id, status: "VALIDATED", metrics }, 201);
+  }
+
+  const tree = await subsetTree(env);
+  if (pathname === "/subsets") {
+    const ids = new Map();
+    for (const item of tree) {
+      const id = item.path.split("/")[1];
+      ids.set(id, (ids.get(id) || []).concat(item));
+    }
+    const out = [];
+    for (let n = 1; n <= 60; n++) {
+      const id = `subset_${String(n).padStart(3, "0")}`;
+      const images = ids.get(id) || [];
+      if (!images.length) continue;
+      let row = env.SURVEY_DB ? await subsetRow(env.SURVEY_DB, id) : null;
+      if (!row && tree.some((x) => x.path === `subsets/${id}/validacion.json`)) {
+        try {
+          const saved = await subsetJson(env, `subsets/${id}/validacion.json`);
+          row = { subset_id: id, ...saved.metrics, validated_at: saved.validatedAt };
+        } catch {  }
+      }
+      out.push({ id, imageCount: images.length, status: row ? "VALIDATED" : "AVAILABLE",
+        ...(row ? { metrics: subsetMetrics(row), validatedAt: row.validated_at } : {}) });
+    }
+    const response = jsonResponse(out);
+    response.headers.set("Cache-Control", "max-age=0");
+    return response;
+  }
+  if (file) {
+    const id = file[1], name = decodePath(file[2]);
+    const item = tree.find((x) => x.path === `subsets/${id}/${name}`);
+    if (!item || name.includes("/") || name.includes("\\") || name === "." || name === "..") return jsonResponse({ detail: "subset image not found" }, 404);
+    const files = [{ path: item.path }];
+    return proxySubsetDownload(item.path, request, env, files);
+  }
+  if (detail) {
+    const id = detail[1], images = tree.filter((x) => x.path.startsWith(`subsets/${id}/`));
+    if (!images.length) return jsonResponse({ detail: "subset not found" }, 404);
+    return jsonResponse({ id, images: images.map((x) => ({ name: baseName(x.path), size_bytes: x.size ?? x.lfs?.size ?? null, downloadUrl: `/subsets/${id}/files/${encodeURIComponent(baseName(x.path))}` })) });
+  }
+  return null;
+}
+
+/**
+ * Transmite una imagen del dataset conservando soporte de rango y respuestas HEAD.
+ * Añade credenciales si están configuradas, devuelve redirecciones upstream y
+ * transforma errores HTTP upstream en 502. La respuesta se transmite sin
+ * almacenar el cuerpo en memoria y limita los encabezados reenviados.
+ */
+async function proxySubsetDownload(path, request, env) {
+
+  const headers = {};
+  if (subsetsTokenOf(env)) headers.Authorization = `Bearer ${subsetsTokenOf(env)}`;
+  for (const name of ["range", "if-range"]) if (request.headers.get(name)) headers[name] = request.headers.get(name);
+  const upstream = await fetch(`https://huggingface.co/datasets/${encodePath(subsetsRepoOf(env))}/resolve/${encodeURIComponent(env.HF_SUBSETS_BRANCH || "main")}/${encodePath(path)}`, { headers, redirect: "manual", method: request.method });
+  if (upstream.status >= 300 && upstream.status < 400) {
+    const location = upstream.headers.get("location"); upstream.body?.cancel().catch(() => {});
+    return new Response(null, { status: 302, headers: { ...(location ? { Location: location } : {}), "Access-Control-Allow-Origin": "*" } });
+  }
+  if (upstream.status >= 400) { upstream.body?.cancel().catch(() => {}); return jsonResponse({ detail: "upstream download failed" }, 502); }
+  const out = new Headers();
+  for (const name of ["content-type", "content-length", "content-range", "accept-ranges"]) if (upstream.headers.get(name)) out.set(name, upstream.headers.get(name));
+  out.set("Cache-Control", "public, max-age=300, stale-while-revalidate=3600");
+  out.set("Access-Control-Allow-Origin", "*");
+  return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: out });
+}
+
+/**
+ * Obtiene y filtra el árbol del repositorio de modelos con caché Cloudflare.
+ * Conserva archivos ONNX/JSON bajo el prefijo móvil, con tamaño y fecha cuando
+ * están disponibles. El caché puede no existir en ejecución local; en ese caso
+ * consulta Hugging Face directamente. La red y errores HTTP se propagan.
+ */
+async function getTreeFiles(env, ctx) {
+
+  const prefix = mobilePrefix(env);
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const cacheKey = new Request(`https://dermica-cache.local/hf-tree/${prefix}`);
+  if (cache) {
+    const hit = await cache.match(cacheKey);
+    if (hit) return await hit.json();
+  }
+
+  const headers = {};
+  if (env.HF_TOKEN) headers.Authorization = `Bearer ${env.HF_TOKEN}`;
+
+  const url =
+    `https://huggingface.co/api/models/${encodePath(repoOf(env))}` +
+    `/tree/${encodeURIComponent(branchOf(env))}/${encodePath(prefix)}?recursive=true`;
+  const res = await fetch(url, { headers });
+  if (!res.ok) throw new Error(`HF tree ${res.status}`);
+  const items = await res.json();
+
+  const files = items
+    .filter(
+      (item) =>
+        item.type === "file" &&
+        isMobilePath(item.path || "", prefix) &&
+        DOWNLOADABLE.has(extOf(item.path || "")) &&
+        baseName(item.path) !== ".gitattributes",
+    )
+    .map((item) => ({
+      path: item.path,
+      size_bytes: item.size ?? item.lfs?.size ?? null,
+      updated_at: item.lastModified ?? item.updatedAt ?? null,
+    }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+
+  if (cache) {
+    const response = new Response(JSON.stringify(files), {
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": `public, max-age=${TREE_CACHE_TTL}`,
+      },
+    });
+    if (ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, response));
+  }
+  return files;
+}
+
+/**
+ * Añade a cada metadato la ruta local del Worker para descargarlo.
+ * No modifica la lista original ni valida de nuevo sus elementos, porque se
+ * aplica al catálogo ya filtrado.
+ */
+function withDownloadUrl(files) {
+  return files.map((item) => ({
+    ...item,
+    download_url: `/download/${encodePath(item.path)}`,
+  }));
+}
+
+/**
+ * Descarga por streaming un artefacto de modelo listado y soporta peticiones de rango.
+ * Rechaza rutas que no sean coincidencia exacta en el catálogo, añade el token
+ * opcional, sigue el comportamiento de redirección manual y filtra encabezados.
+ * HEAD omite el cuerpo; un fallo upstream se traduce a 502 sin cargar el archivo
+ * completo en memoria.
+ */
+async function proxyDownload(path, request, env, files) {
+  if (!isListedPath(path, files, mobilePrefix(env))) return jsonResponse({ detail: "model not found" }, 404);
+
+  const upstreamUrl =
+    `https://huggingface.co/${encodePath(repoOf(env))}` +
+    `/resolve/${encodeURIComponent(branchOf(env))}/${encodePath(path)}`;
+  const headers = {};
+  if (env.HF_TOKEN) headers.Authorization = `Bearer ${env.HF_TOKEN}`;
+  for (const name of ["range", "if-range"]) {
+    const value = request.headers.get(name);
+    if (value) headers[name] = value;
+  }
+
+  const upstream = await fetch(upstreamUrl, { headers, redirect: "manual", method: request.method });
+  if (upstream.status >= 300 && upstream.status < 400) {
+    const location = upstream.headers.get("location");
+    upstream.body?.cancel().catch(() => {});
+    return new Response(null, {
+      status: 302,
+      headers: {
+        ...(location ? { Location: location } : {}),
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
+  }
+  if (upstream.status >= 400) {
+    upstream.body?.cancel().catch(() => {});
+    return jsonResponse({ detail: "upstream download failed" }, 502);
+  }
+
+  const outHeaders = new Headers();
+  for (const name of [
+    "content-type",
+    "content-length",
+    "content-range",
+    "accept-ranges",
+    "content-encoding",
+    "etag",
+    "last-modified",
+  ]) {
+    const value = upstream.headers.get(name);
+    if (value) outHeaders.set(name, value);
+  }
+  const filename = baseName(path).replace(/[\r\n"\\]/g, "_");
+  outHeaders.set("Content-Disposition", `attachment; filename="${filename}"`);
+  outHeaders.set("Access-Control-Allow-Origin", "*");
+  if (upstream.status === 200 || upstream.status === 206) {
+    outHeaders.set("Cache-Control", "public, max-age=300, stale-while-revalidate=3600");
+  }
+
+  /* El cuerpo upstream se transmite directamente: almacenarlo por completo
+   * duplicaría en memoria el tamaño de los modelos, que pueden ser grandes. */
+  return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: outHeaders });
+}
+
+/**
+ * Valida y almacena una respuesta SUS sin puntuarla ni analizarla.
+ * Requiere D1, diez enteros de 1 a 5 y un nombre de hasta 120 caracteres salvo
+ * cuando la respuesta es anónima. Conserva triggerType conocido y sustituye
+ * valores desconocidos por `unknown`; versiones ausentes se guardan como null.
+ * Los errores de JSON y validación se responden como 400, falta de D1 como 503.
+ */
+async function handleSurvey(request, env) {
+  if (!env.SURVEY_DB) return jsonResponse({ detail: "survey storage not configured" }, 503);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ detail: "invalid json" }, 400);
+  }
+  const scores = body?.scores;
+  const anonymous = body?.anonymous === true;
+  const name = anonymous ? null : (typeof body?.name === "string" ? body.name.trim() : "");
+  const validScores = Array.isArray(scores) && scores.length === 10 &&
+    scores.every((n) => Number.isInteger(n) && n >= 1 && n <= 5);
+  if (!validScores) return jsonResponse({ detail: "scores must be 10 integers in [1,5]" }, 400);
+  if (!anonymous && (!name || name.length > 120)) {
+    return jsonResponse({ detail: "name required when not anonymous" }, 400);
+  }
+  const triggerType = ["image", "subset", "unknown"].includes(body?.triggerType)
+    ? body.triggerType : "unknown";
+  const result = await env.SURVEY_DB.prepare(
+    `INSERT INTO survey_responses
+       (respondent_name, anonymous, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10,
+        trigger_type, app_version, consent_version)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    name, anonymous ? 1 : 0, ...scores, triggerType,
+    body?.appVersion ?? null, body?.consentVersion ?? null,
+  ).run();
+  return jsonResponse({ ok: true, id: result?.meta?.last_row_id ?? null }, 201);
+}
+
+/**
+ * Enruta peticiones HTTP del Worker, controla métodos y convierte fallos externos en 502.
+ * Acepta OPTIONS para CORS, restringe escrituras a encuesta y validaciones,
+ * resuelve salud, subconjuntos, catálogo, versiones y descargas. `env` puede
+ * faltar en pruebas y `ctx` habilita caché no bloqueante. Las rutas desconocidas
+ * devuelven 404; errores atrapados en el flujo central se ocultan tras un error
+ * upstream genérico para no filtrar detalles internos.
+ */
+export async function handleRequest(request, env = {}, ctx) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "*",
+      },
+    });
+  }
+  if (!["GET", "HEAD"].includes(request.method) &&
+      !(request.method === "POST" && (path === "/survey" || /^\/subsets\/subset_\d{3}\/validations$/.test(path)))) {
+    return jsonResponse({ detail: "method not allowed" }, 405);
+  }
+
+  try {
+    if (path === "/health") {
+      return jsonResponse({
+        status: "ok",
+        service: "dermica-mobile-models",
+        repo: repoOf(env),
+        mobile_prefix: mobilePrefix(env),
+        runtime: "cloudflare-workers",
+        uptime_s: Math.floor((performance.now() - startedAt) / 1000),
+      });
+    }
+
+    if (path === "/survey") return await handleSurvey(request, env);
+    if (path === "/subsets" || path.startsWith("/subsets/")) {
+      const response = await handleSubsets(request, env, ctx, path);
+      if (response) return response;
+    }
+
+    const files = withDownloadUrl(await getTreeFiles(env, ctx));
+
+    if (path === "/") {
+      const links = files
+        .map(
+          (item) =>
+            `<li><a href="${item.download_url}">${item.path}</a></li>`,
+        )
+        .join("");
+      const html =
+        "<!doctype html><html><head><title>Dérmica Mobile Models</title></head>" +
+        "<body><h1>Dérmica Mobile Models</h1><p><a href='/mobile/models/latest'>Latest version</a> " +
+        "| <a href='/mobile/models/latest/download'>Download latest</a></p><ul>" +
+        links +
+        "</ul></body></html>";
+      return new Response(html, {
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    }
+
+    if (path === "/models") return jsonResponse(files);
+
+    if (path.startsWith("/models/")) {
+      const wanted = decodePath(path.slice("/models/".length));
+      const found = files.find((item) => item.path === wanted);
+      return found ? jsonResponse(found) : jsonResponse({ detail: "model not found" }, 404);
+    }
+
+    if (path === "/versions") return jsonResponse(buildVersions(files, 5, mobilePrefix(env)));
+
+    if (path === "/versions/latest" || path === "/mobile/models/latest") {
+      const available = buildVersions(files, 5, mobilePrefix(env));
+      return available.length
+        ? latestResponse(available[0])
+        : jsonResponse({ detail: "no model versions found" }, 404);
+    }
+
+    if (path === "/download/latest" || path === "/mobile/models/latest/download") {
+      const available = buildVersions(files, 5, mobilePrefix(env));
+      if (!available.length) {
+        return jsonResponse({ detail: "no model versions found" }, 404);
+      }
+      return proxyDownload(available[0].primary.path, request, env, files);
+    }
+
+    if (path.startsWith("/download/")) {
+      return proxyDownload(decodePath(path.slice("/download/".length)), request, env, files);
+    }
+
+    return jsonResponse({ detail: "not found" }, 404);
+  } catch {
+    return jsonResponse({ detail: "upstream error" }, 502);
+  }
+}
+
+export default {
+  /**
+   * Adaptador de entrada requerido por Cloudflare: delega el ciclo HTTP en el enrutador común.
+   * Reenvía sin transformar Request, bindings ni contexto, de modo que las
+   * pruebas pueden invocar directamente la misma función `handleRequest`.
+   */
+  fetch(request, env, ctx) {
+    return handleRequest(request, env, ctx);
+  },
+};

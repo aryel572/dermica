@@ -1,0 +1,18 @@
+name = "dermica-models"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+workers_dev = true
+
+[vars]
+HF_REPO_ID = "aryel572/repo-models"
+HF_BRANCH = "main"
+# Solo se catalogan/descargan modelos bajo este prefijo del repo.
+HF_MOBILE_PREFIX = "mobile"
+HF_SUBSETS_REPO_ID = "aryel572/dermica-subconjuntos"
+HF_SUBSETS_BRANCH = "main"
+# HF_TOKEN va como secret: wrangler secret put HF_TOKEN (nunca en este archivo)
+
+[[d1_databases]]
+binding = "SURVEY_DB"
+database_name = "dermica-survey"
+database_id = "ebb2ac6a-a431-4464-be34-70ca8f8cdb21"

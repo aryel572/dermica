@@ -1,0 +1,293 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import worker, { buildVersions, isListedPath } from "../src/index.js";
+
+const ENV = {
+  HF_TOKEN: "tok-test",
+  HF_REPO_ID: "aryel572/repo-models",
+  HF_BRANCH: "main",
+};
+
+const TREE = [
+  { type: "file", path: ".gitattributes", size: 1519 },
+  { type: "file", path: "heavy/v1/best_model.pt", size: 111357575 },
+  { type: "file", path: "convnext_tiny_mixup_serio/metrics.json", size: 1266 },
+  { type: "file", path: "mobile/v1/model.onnx", size: 55750097 },
+  { type: "file", path: "mobile/v1/model_manifest.json", size: 1161 },
+  { type: "file", path: "mobile/v1/epoch010.pt", size: 445449383 },
+  { type: "folder", path: "mobile/v1", size: null },
+];
+
+/**
+ * Sustituye fetch global por respuestas deterministas para árbol y descarga HF.
+ * Conserva URL/opciones de la descarga en `captured` para verificar cabeceras y
+ * rango, y rechaza cualquier ruta no prevista para detectar llamadas inesperadas.
+ */
+function stubFetch(captured) {
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("/tree/")) return Response.json(TREE);
+    if (u.includes("/resolve/")) {
+      captured.url = u;
+      captured.init = init;
+      const range = init.headers?.range;
+      return new Response("MODELBYTES", {
+        status: range ? 206 : 200,
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": "10",
+          ...(range ? { "Content-Range": "bytes 0-9/111357575" } : {}),
+        },
+      });
+    }
+    throw new Error(`unexpected fetch: ${u}`);
+  };
+}
+
+/**
+ * Comprueba que el catálogo agrupa solo archivos móviles y elige ONNX primario.
+ * El fixture también contiene checkpoint, cuyo tamaño mayor no debe convertirlo
+ * en artefacto descargable principal.
+ */
+test("buildVersions: solo prefijo móvil, primario .onnx y excluye checkpoints", () => {
+  const files = TREE.filter((i) => i.type === "file" && i.path.startsWith("mobile/")).map((i) => ({
+    path: i.path,
+    size_bytes: i.size,
+    updated_at: null,
+    download_url: `/download/${i.path}`,
+  }));
+  const versions = buildVersions(files);
+  assert.equal(versions[0].version, "v1");
+  assert.equal(versions[0].primary.path, "mobile/v1/model.onnx");
+  assert.equal(versions[0].primary.size_bytes, 55750097);
+  assert.equal(versions.length, 1);
+});
+
+/**
+ * Verifica bloqueo de traversal, rutas fuera de catálogo y modelos pesados.
+ * Incluye separadores absolutos/invertidos y una ruta móvil no enumerada.
+ */
+test("isListedPath: rechaza traversal, pesados y exige catálogo", () => {
+  const files = [{ path: "mobile/v1/model.onnx" }];
+  assert.equal(isListedPath("mobile/v1/model.onnx", files), true);
+  assert.equal(isListedPath("heavy/v1/best_model.pt", files), false);
+  assert.equal(isListedPath("../etc/passwd", files), false);
+  assert.equal(isListedPath("/mobile/v1/model.onnx", files), false);
+  assert.equal(isListedPath("mobile\\v1\\model.onnx", files), false);
+  assert.equal(isListedPath("mobile/v1/nope.onnx", files), false);
+});
+
+/**
+ * Comprueba rutas de salud, versión reciente y metadatos de un modelo listado.
+ * Asegura códigos de error para recursos pesados/inexistentes y caché breve de latest.
+ */
+test("handler: /health, /versions/latest y /models/{path}", async () => {
+  stubFetch({});
+  const health = await worker.fetch(new Request("http://w/health"), ENV);
+  assert.equal(health.status, 200);
+  assert.equal((await health.json()).service, "dermica-mobile-models");
+
+  const latest = await worker.fetch(new Request("http://w/mobile/models/latest"), ENV);
+  assert.equal(latest.status, 200);
+  assert.equal(latest.headers.get("cache-control"), "public, max-age=60");
+  assert.equal((await latest.json()).version, "v1");
+
+  const one = await worker.fetch(new Request("http://w/models/mobile/v1/model.onnx"), ENV);
+  assert.equal(one.status, 200);
+  assert.equal((await one.json()).path, "mobile/v1/model.onnx");
+
+  const heavy = await worker.fetch(new Request("http://w/models/heavy/v1/best_model.pt"), ENV);
+  assert.equal(heavy.status, 404);
+  const missing = await worker.fetch(new Request("http://w/models/mobile/v1/nope.onnx"), ENV);
+  assert.equal(missing.status, 404);
+});
+
+/**
+ * Comprueba proxy de descarga con rango, autenticación y encabezados de archivo.
+ * El upstream simulado devuelve 206 y el cuerpo se consume para confirmar
+ * transferencia; el token solo se verifica en la solicitud upstream.
+ */
+test("handler: /download/latest proxya en streaming con Range y Authorization", async () => {
+  const captured = {};
+  stubFetch(captured);
+  const req = new Request("http://w/mobile/models/latest/download", {
+    headers: { Range: "bytes=0-9" },
+  });
+  const res = await worker.fetch(req, ENV);
+  assert.equal(res.status, 206);
+  assert.equal(res.headers.get("cache-control"), "public, max-age=300, stale-while-revalidate=3600");
+  assert.equal(res.headers.get("content-range"), "bytes 0-9/111357575");
+  assert.match(res.headers.get("content-disposition"), /model\.onnx/);
+  assert.equal(captured.init.headers.Authorization, "Bearer tok-test");
+  assert.equal(captured.init.headers.range, "bytes=0-9");
+  assert.equal(await res.text(), "MODELBYTES");
+});
+
+/**
+ * Verifica redirección manual y traducción de error upstream sin cachear fallos.
+ * Asegura que la ubicación firmada se conserva y que un 404 remoto se convierte
+ * en 502 sin encabezado Cache-Control público.
+ */
+test("download: redirects to HF without exposing token; errors are not publicly cached", async () => {
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).includes("/tree/")) return Response.json(TREE);
+    if (String(url).includes("/resolve/")) {
+      assert.equal(init.redirect, "manual");
+      return new Response(null, { status: 302, headers: { Location: "https://cdn.example/signed?sig=private" } });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  const redirected = await worker.fetch(new Request("http://w/download/mobile/v1/model.onnx"), ENV);
+  assert.equal(redirected.status, 302);
+  assert.equal(redirected.headers.get("location"), "https://cdn.example/signed?sig=private");
+  assert.equal(redirected.headers.get("cache-control"), null);
+
+  globalThis.fetch = async (url) => String(url).includes("/tree/")
+    ? Response.json(TREE)
+    : new Response("failure", { status: 404 });
+  const failed = await worker.fetch(new Request("http://w/download/mobile/v1/model.onnx"), ENV);
+  assert.equal(failed.status, 502);
+  assert.equal(failed.headers.get("cache-control"), null);
+});
+
+/**
+ * Comprueba validación y persistencia simulada de una encuesta anónima.
+ * Inspecciona argumentos SQL enlazados y verifica que un formulario incompleto
+ * se rechaza con 400.
+ */
+test("handler: POST /survey valida y guarda en D1 (fake)", async () => {
+  const captured = {};
+  const env = {
+    ...ENV,
+    SURVEY_DB: {
+      prepare(sql) {
+        captured.sql = sql;
+        return {
+          bind(...args) {
+            captured.args = args;
+            return { run: async () => ({ meta: { last_row_id: 7 } }) };
+          },
+        };
+      },
+    },
+  };
+  const ok = await worker.fetch(new Request("http://w/survey", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: null, anonymous: true, scores: [5,4,5,2,4,2,5,2,4,2], triggerType: "image" }),
+  }), env);
+  assert.equal(ok.status, 201);
+  assert.equal((await ok.json()).id, 7);
+  assert.equal(captured.args[0], null);
+  assert.equal(captured.args[1], 1);
+  assert.deepEqual(captured.args.slice(2, 12), [5,4,5,2,4,2,5,2,4,2]);
+
+  const bad = await worker.fetch(new Request("http://w/survey", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "", anonymous: false, scores: [1,2,3] }),
+  }), env);
+  assert.equal(bad.status, 400);
+});
+
+/**
+ * Comprueba que una ruta con traversal se rechaza antes de consultar Hugging Face.
+ * La ausencia de URL capturada asegura que la frontera de validación precede a red.
+ */
+test("handler: /download con traversal devuelve 404 sin llamar a HF", async () => {
+  const captured = {};
+  stubFetch(captured);
+  const res = await worker.fetch(new Request("http://w/download/%2E%2E/secret.pt"), ENV);
+  assert.equal(res.status, 404);
+  assert.equal(captured.url, undefined);
+});
+
+/**
+ * Verifica que la ruta de un checkpoint pesado no puede descargarse desde el catálogo móvil.
+ * Aunque el cliente solicite rango, no debe realizarse ninguna petición upstream.
+ */
+test("handler: la carpeta pesada no es descargable por la API móvil", async () => {
+  const captured = {};
+  stubFetch(captured);
+  const res = await worker.fetch(
+    new Request("http://w/download/heavy/v1/best_model.pt", {headers: {Range: "bytes=0-9"}}),
+    ENV,
+  );
+  assert.equal(res.status, 404);
+  assert.equal(captured.url, undefined);
+});
+
+/**
+ * Comprueba catálogo, manifiesto sin verdad privada y proxy de imágenes con Range.
+ * Usa árbol remoto simulado para confirmar cantidad por subconjunto, redirección
+ * y conservación del Content-Range en la descarga parcial.
+ */
+test("subsets: catálogo, manifiesto privado y proxy de imagen", async () => {
+  const subsetTree = Array.from({ length: 15 }, (_, i) => ({
+    type: "file", path: `subsets/subset_001/ISIC_${String(i).padStart(3, "0")}.jpg`, size: 20,
+  }));
+  let mode = "redirect";
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("/tree/")) return Response.json(subsetTree);
+    if (u.includes("/resolve/") && u.includes(".jpg")) return mode === "redirect"
+      ? new Response(null, { status: 302, headers: { Location: "https://cdn.test/image" } })
+      : new Response("bytes", { status: 206, headers: { "Content-Range": "bytes 0-4/20" } });
+    throw new Error(`unexpected fetch ${u}`);
+  };
+  const env = { ...ENV, HF_SUBSETS_TOKEN: "subset-secret", SURVEY_DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) } };
+  const catalog = await worker.fetch(new Request("http://w/subsets"), env);
+  assert.equal(catalog.headers.get("cache-control"), "max-age=0");
+  assert.equal((await catalog.json())[0].imageCount, 15);
+  const manifest = await worker.fetch(new Request("http://w/subsets/subset_001"), env);
+  const json = await manifest.json();
+  assert.equal(json.images.length, 15);
+  assert.equal(JSON.stringify(json).includes("ground_truth"), false);
+  const redirected = await worker.fetch(new Request("http://w/subsets/subset_001/files/ISIC_000.jpg"), env);
+  assert.equal(redirected.status, 302);
+  mode = "range";
+  const ranged = await worker.fetch(new Request("http://w/subsets/subset_001/files/ISIC_000.jpg", { headers: { Range: "bytes=0-4" } }), env);
+  assert.equal(ranged.status, 206);
+  assert.equal(ranged.headers.get("content-range"), "bytes 0-4/20");
+});
+
+/**
+ * Verifica validación end-to-end simulada: métricas, escritura D1, publicación HF y conflicto.
+ * Incluye selección incompleta y asegura que un duplicado no genera una segunda
+ * publicación remota.
+ */
+test("subsets: validación calcula métricas, inserta y publica una sola vez", async () => {
+  const names = Array.from({ length: 15 }, (_, i) => `ISIC_${String(i).padStart(3, "0")}.jpg`);
+  const truth = Object.fromEntries(names.map((n, i) => [n, i < 8 ? "BCC" : "NO_BCC"]));
+  const imageTree = names.map((n) => ({ type: "file", path: `subsets/subset_001/${n}`, size: 10 }));
+  let row = null, pushes = 0, pushed = null;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("/tree/")) return Response.json(imageTree);
+    if (u.includes("/resolve/") && u.includes("ground_truth")) return Response.json(truth);
+    if (u.includes("/api/datasets/") && u.includes("/commit/")) { pushes++; pushed = JSON.parse(init.body); return Response.json({ ok: true }); }
+    throw new Error(`unexpected fetch ${u}`);
+  };
+  const db = { prepare(sql) { return { bind(...args) { return sql.startsWith("SELECT")
+    ? { first: async () => row }
+    : { run: async () => { row = { subset_id: args[0], tp: args[1], tn: args[2], fp: args[3], fn: args[4], ta: args[5], nfs: args[6], peo: args[7], validated_at: args[8] }; } }; } }; } };
+  const env = { ...ENV, HF_SUBSETS_TOKEN: "subset-secret", SURVEY_DB: db };
+  const selections = Object.fromEntries(names.map((n, i) => [n, i < 7 || i === 8 ? "BCC" : "NO_BCC"]));
+  const request = () => new Request("http://w/subsets/subset_001/validations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ selections }) });
+  const res = await worker.fetch(request(), env);
+  assert.equal(res.status, 201);
+  assert.deepEqual((await res.json()).metrics, { tp: 7, tn: 6, fp: 1, fn: 1, ta: 86.66666666666667, nfs: 1, peo: 12.5 });
+  assert.equal(pushes, 1);
+  assert.equal(pushed.summary, "Validacion subset_001");
+  assert.equal(pushed.operations[0].path, "subsets/subset_001/validacion.json");
+  const saved = JSON.parse(Buffer.from(pushed.operations[0].content, "base64").toString());
+  assert.equal(saved.status, "VALIDADO");
+  assert.deepEqual(saved.metrics, { tp: 7, tn: 6, fp: 1, fn: 1, ta: 86.66666666666667, nfs: 1, peo: 12.5 });
+  const duplicate = await worker.fetch(request(), env);
+  assert.equal(duplicate.status, 409);
+  assert.equal(pushes, 1);
+  row = null;
+  const incomplete = await worker.fetch(new Request("http://w/subsets/subset_001/validations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ selections: {} }) }), env);
+  assert.equal(incomplete.status, 400);
+});
