@@ -14,8 +14,6 @@ run() {
   if "$@"; then echo "OK  $name"; else echo "FAIL $name"; rc=1; fi
 }
 
-run "react-native: jest" bash -c "cd '$ROOT/apps/mobile-react-native' && npm test -- --silent"
-run "react-native: tsc" bash -c "cd '$ROOT/apps/mobile-react-native' && npx tsc --noEmit"
 run "worker: node test" bash -c "cd '$ROOT/services/worker' && node --test tests/test_cloudflare_worker.mjs"
 run "api-espejo: unittest" bash -c "cd '$ROOT/services/api-espejo' && python3 -m unittest discover -s tests"
 run "android: gradle test" bash -c "cd '$ROOT/apps/mobile-android' && ./gradlew test --console=plain -q"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Este asistente instala dependencias de las zonas seleccionadas y muestra las
-# acciones potencialmente ejecutadas. Las opciones controlan ML, React Native,
+# acciones potencialmente ejecutadas. Las opciones controlan ML, Android,
 # Android, Worker y API espejo; sin selección explícita se eligen todas. El modo
 # de simulación evita ejecutar comandos de instalación, pero el bloque final
 # de credenciales conserva instrucciones y detección de archivo existente.
@@ -8,24 +8,23 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DRY_RUN=0
-DO_ML=0; DO_RN=0; DO_ANDROID=0; DO_WORKER=0; DO_ESPEJO=0; ML_LOCAL=0
+DO_ML=0; DO_ANDROID=0; DO_WORKER=0; DO_ESPEJO=0; ML_LOCAL=0
 
 for arg in "$@"; do
   case "$arg" in
     --ml) DO_ML=1 ;;
     --ml-local) DO_ML=1; ML_LOCAL=1 ;;
-    --rn) DO_RN=1 ;;
     --android) DO_ANDROID=1 ;;
     --worker) DO_WORKER=1 ;;
     --espejo) DO_ESPEJO=1 ;;
-    --all) DO_ML=1; DO_RN=1; DO_ANDROID=1; DO_WORKER=1; DO_ESPEJO=1 ;;
+    --all) DO_ML=1; DO_ANDROID=1; DO_WORKER=1; DO_ESPEJO=1 ;;
     --dry-run) DRY_RUN=1 ;;
     -h|--help) sed -n '1,20p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
-if [ "$DO_ML$DO_RN$DO_ANDROID$DO_WORKER$DO_ESPEJO" = "00000" ]; then
-  DO_ML=1; DO_RN=1; DO_ANDROID=1; DO_WORKER=1; DO_ESPEJO=1
+if [ "$DO_ML$DO_ANDROID$DO_WORKER$DO_ESPEJO" = "0000" ]; then
+  DO_ML=1; DO_ANDROID=1; DO_WORKER=1; DO_ESPEJO=1
 fi
 
 run() {
@@ -79,11 +78,6 @@ if [ "$DO_ML" = "1" ]; then
   fi
 fi
 
-if [ "$DO_RN" = "1" ]; then
-  section "React Native (apps/mobile-react-native)"
-  run bash -c "cd '$ROOT/apps/mobile-react-native' && npm ci"
-fi
-
 if [ "$DO_ANDROID" = "1" ]; then
   section "Android Kotlin (apps/mobile-android)"
   run bash -c "cd '$ROOT/apps/mobile-android' && chmod +x gradlew && ./gradlew test --console=plain -q"
@@ -123,7 +117,6 @@ cat <<'EOF'
              npx wrangler secret put HF_TOKEN
              npx wrangler d1 execute dermica-survey --remote --file schema_subsets.sql
 4. Mobile server URL (only if you deploy your own Worker):
-   - RN:     apps/mobile-react-native/src/config/server.ts  (SERVER_BASE_URL)
    - Kotlin: apps/mobile-android/.../NativeEngine.kt         (SERVER constant)
 EOF
 
