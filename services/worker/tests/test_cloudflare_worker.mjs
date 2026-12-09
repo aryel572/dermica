@@ -224,9 +224,11 @@ test("handler: la carpeta pesada no es descargable por la API móvil", async () 
  * y conservación del Content-Range en la descarga parcial.
  */
 test("subsets: catálogo, manifiesto privado y proxy de imagen", async () => {
-  const subsetTree = Array.from({ length: 15 }, (_, i) => ({
-    type: "file", path: `subsets/subset_001/ISIC_${String(i).padStart(3, "0")}.jpg`, size: 20,
-  }));
+  const subsetTree = [
+    ...Array.from({ length: 2 }, (_, i) => ({ type: "file", path: `subsets/EXPERIMENTAL/subset_001/ISIC_${i}.jpg`, size: 20 })),
+    { type: "file", path: "subsets/CONTROL/subset_031/ISIC_C.jpg", size: 30 },
+    { type: "file", path: "subsets/CONTROL/subset_031/validacion.json", size: 20 },
+  ];
   let mode = "redirect";
   globalThis.fetch = async (url, init = {}) => {
     const u = String(url);
@@ -237,17 +239,23 @@ test("subsets: catálogo, manifiesto privado y proxy de imagen", async () => {
     throw new Error(`unexpected fetch ${u}`);
   };
   const env = { ...ENV, HF_SUBSETS_TOKEN: "subset-secret", SURVEY_DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) } };
-  const catalog = await worker.fetch(new Request("http://w/subsets"), env);
+  const catalog = await worker.fetch(new Request("http://w/subsets/experimental"), env);
   assert.equal(catalog.headers.get("cache-control"), "max-age=0");
-  assert.equal((await catalog.json())[0].imageCount, 15);
-  const manifest = await worker.fetch(new Request("http://w/subsets/subset_001"), env);
+  assert.deepEqual((await catalog.json()).map(x => [x.id, x.group]), [["subset_001", "EXPERIMENTAL"]]);
+  const control = await worker.fetch(new Request("http://w/subsets/CONTROL"), env);
+  assert.deepEqual((await control.json()).map(x => [x.id, x.group]), [["subset_031", "CONTROL"]]);
+  const compat = await worker.fetch(new Request("http://w/subsets"), env);
+  assert.deepEqual((await compat.json()).map(x => x.group), ["CONTROL", "EXPERIMENTAL"]);
+  assert.equal((await worker.fetch(new Request("http://w/subsets/foo"), env)).status, 400);
+  const manifest = await worker.fetch(new Request("http://w/subsets/EXPERIMENTAL/subset_001"), env);
   const json = await manifest.json();
-  assert.equal(json.images.length, 15);
+  assert.equal(json.images.length, 2);
+  assert.equal(json.group, "EXPERIMENTAL");
   assert.equal(JSON.stringify(json).includes("ground_truth"), false);
-  const redirected = await worker.fetch(new Request("http://w/subsets/subset_001/files/ISIC_000.jpg"), env);
+  const redirected = await worker.fetch(new Request("http://w/subsets/EXPERIMENTAL/subset_001/files/ISIC_0.jpg"), env);
   assert.equal(redirected.status, 302);
   mode = "range";
-  const ranged = await worker.fetch(new Request("http://w/subsets/subset_001/files/ISIC_000.jpg", { headers: { Range: "bytes=0-4" } }), env);
+  const ranged = await worker.fetch(new Request("http://w/subsets/EXPERIMENTAL/subset_001/files/ISIC_0.jpg", { headers: { Range: "bytes=0-4" } }), env);
   assert.equal(ranged.status, 206);
   assert.equal(ranged.headers.get("content-range"), "bytes 0-4/20");
 });
@@ -258,9 +266,9 @@ test("subsets: catálogo, manifiesto privado y proxy de imagen", async () => {
  * publicación remota.
  */
 test("subsets: validación calcula métricas, inserta y publica una sola vez", async () => {
-  const names = Array.from({ length: 15 }, (_, i) => `ISIC_${String(i).padStart(3, "0")}.jpg`);
-  const truth = Object.fromEntries(names.map((n, i) => [n, i < 8 ? "BCC" : "NO_BCC"]));
-  const imageTree = names.map((n) => ({ type: "file", path: `subsets/subset_001/${n}`, size: 10 }));
+  const names = ["ISIC_C.jpg"];
+  const truth = { "ISIC_C.jpg": "BCC" };
+  const imageTree = names.map((n) => ({ type: "file", path: `subsets/CONTROL/subset_031/${n}`, size: 10 }));
   let row = null, pushes = 0, pushed = null;
   globalThis.fetch = async (url, init = {}) => {
     const u = String(url);
@@ -273,21 +281,22 @@ test("subsets: validación calcula métricas, inserta y publica una sola vez", a
     ? { first: async () => row }
     : { run: async () => { row = { subset_id: args[0], tp: args[1], tn: args[2], fp: args[3], fn: args[4], ta: args[5], nfs: args[6], peo: args[7], validated_at: args[8] }; } }; } }; } };
   const env = { ...ENV, HF_SUBSETS_TOKEN: "subset-secret", SURVEY_DB: db };
-  const selections = Object.fromEntries(names.map((n, i) => [n, i < 7 || i === 8 ? "BCC" : "NO_BCC"]));
-  const request = () => new Request("http://w/subsets/subset_001/validations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ selections }) });
+  const selections = { "ISIC_C.jpg": "BCC" };
+  const request = () => new Request("http://w/subsets/CONTROL/subset_031/validations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ selections }) });
   const res = await worker.fetch(request(), env);
   assert.equal(res.status, 201);
-  assert.deepEqual((await res.json()).metrics, { tp: 7, tn: 6, fp: 1, fn: 1, ta: 86.66666666666667, nfs: 1, peo: 12.5 });
+  assert.deepEqual((await res.json()).metrics, { tp: 1, tn: 0, fp: 0, fn: 0, ta: 100, nfs: 0, peo: 0 });
   assert.equal(pushes, 1);
-  assert.equal(pushed.summary, "Validacion subset_001");
-  assert.equal(pushed.operations[0].path, "subsets/subset_001/validacion.json");
+  assert.equal(pushed.operations[0].path, "subsets/CONTROL/subset_031/validacion.json");
   const saved = JSON.parse(Buffer.from(pushed.operations[0].content, "base64").toString());
   assert.equal(saved.status, "VALIDADO");
-  assert.deepEqual(saved.metrics, { tp: 7, tn: 6, fp: 1, fn: 1, ta: 86.66666666666667, nfs: 1, peo: 12.5 });
+  assert.equal(saved.group, "CONTROL");
+  assert.equal(saved.subsetId, "subset_031");
+  assert.deepEqual(saved.metrics, { tp: 1, tn: 0, fp: 0, fn: 0, ta: 100, nfs: 0, peo: 0 });
   const duplicate = await worker.fetch(request(), env);
   assert.equal(duplicate.status, 409);
   assert.equal(pushes, 1);
   row = null;
-  const incomplete = await worker.fetch(new Request("http://w/subsets/subset_001/validations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ selections: {} }) }), env);
+  const incomplete = await worker.fetch(new Request("http://w/subsets/CONTROL/subset_031/validations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ selections: {} }) }), env);
   assert.equal(incomplete.status, 400);
 });

@@ -260,19 +260,74 @@ function subsetsTokenOf(env) {
   return env.HF_SUBSETS_TOKEN || env.HF_TOKEN;
 }
 
+const SUBSET_GROUPS = ["EXPERIMENTAL", "CONTROL"];
+
 /**
- * Recupera el árbol remoto y conserva solo imágenes JPG y manifiestos permitidos.
- * Añade autorización opcional, falla ante respuestas HTTP no exitosas y filtra
- * estrictamente rutas bajo `subsets/subset_NNN`. Un repositorio sin archivos
- * coincidentes produce una lista vacía.
+ * Normaliza un grupo de subconjuntos a mayúsculas y lo valida contra los dos
+ * grupos admitidos. Devuelve null para cualquier otro valor.
  */
-async function subsetTree(env) {
+function normalizedGroup(value) {
+  const group = String(value || "").toUpperCase();
+  return SUBSET_GROUPS.includes(group) ? group : null;
+}
+
+/**
+ * Extrae el grupo de una ruta `subsets/<GRUPO>/<id>/<archivo>` y el id del
+ * subconjunto; ambas rutas son relativas al espacio de nombres `subsets`.
+ */
+function groupOfPath(path) { return path.split("/")[1]; }
+function idOfPath(path) { return path.split("/")[2]; }
+
+/**
+ * Recupera el árbol remoto y conserva solo imágenes JPG y manifiestos permitidos
+ * dentro de los grupos EXPERIMENTAL/CONTROL. Añade autorización opcional, falla
+ * ante respuestas HTTP no exitosas y, si se indica `group`, limita el resultado
+ * a ese grupo. Un repositorio sin archivos coincidentes produce una lista vacía.
+ */
+async function subsetTree(env, group) {
   const headers = {};
   if (subsetsTokenOf(env)) headers.Authorization = `Bearer ${subsetsTokenOf(env)}`;
   const url = `https://huggingface.co/api/datasets/${encodePath(subsetsRepoOf(env))}/tree/${encodeURIComponent(env.HF_SUBSETS_BRANCH || "main")}/subsets?recursive=true`;
   const res = await fetch(url, { headers });
   if (!res.ok) throw new Error(`HF subsets tree ${res.status}`);
-  return (await res.json()).filter((x) => x.type === "file" && /^subsets\/subset_\d{3}\/(?:[^/]+\.jpg|validacion\.json)$/i.test(x.path));
+  return (await res.json()).filter((x) => x.type === "file" &&
+    /^subsets\/(EXPERIMENTAL|CONTROL)\/subset_\d{3}\/(?:[^/]+\.jpg|validacion\.json)$/i.test(x.path) &&
+    (!group || groupOfPath(x.path).toUpperCase() === group));
+}
+
+/**
+ * Construye el catálogo de subconjuntos de un grupo (o de ambos si se omite),
+ * derivando el estado de D1 y reconciliando con el `validacion.json` del grupo
+ * cuando no hay fila. Cada elemento incluye su grupo y sus métricas si ya fue
+ * validado; los subconjuntos sin imágenes no aparecen.
+ */
+async function subsetCatalog(env, group) {
+  const tree = await subsetTree(env, group);
+  const byKey = new Map();
+  for (const item of tree) {
+    const key = `${groupOfPath(item.path)}/${idOfPath(item.path)}`;
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(item);
+  }
+  const out = [];
+  for (const [key, items] of [...byKey.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const [groupName, id] = key.split("/");
+    const images = items.filter((x) => x.path.endsWith(".jpg"));
+    if (!images.length) continue;
+    let row = env.SURVEY_DB ? await subsetRow(env.SURVEY_DB, id) : null;
+    if (!row) {
+      const marker = items.find((x) => x.path.endsWith("validacion.json"));
+      if (marker) {
+        try {
+          const saved = await subsetJson(env, marker.path);
+          if (saved?.metrics) row = { subset_id: id, ...saved.metrics, validated_at: saved.validatedAt };
+        } catch {  }
+      }
+    }
+    out.push({ id, group: groupName, imageCount: images.length, status: row ? "VALIDATED" : "AVAILABLE",
+      ...(row ? { metrics: subsetMetrics(row), validatedAt: row.validated_at } : {}) });
+  }
+  return out;
 }
 
 /**
@@ -316,17 +371,31 @@ async function subsetJson(env, path) {
  * registro en D1 es la fuente que gobierna conflictos y respuestas posteriores.
  */
 async function handleSubsets(request, env, ctx, pathname) {
-  const file = /^\/subsets\/(subset_\d{3})\/files\/([^/]+)$/.exec(pathname);
-  const detail = /^\/subsets\/(subset_\d{3})$/.exec(pathname);
-  if (request.method === "POST" && /^\/subsets\/subset_\d{3}\/validations$/.test(pathname)) {
-
-    const id = pathname.split("/")[2];
+  const parts = pathname.split("/").filter(Boolean).map(decodePath);
+  const group = parts.length > 1 ? normalizedGroup(parts[1]) : null;
+  const id = parts.length > 2 ? parts[2] : null;
+  const file = parts.length === 5 && parts[3] === "files" ? parts[4] : null;
+  const validation = parts.length === 4 && parts[3] === "validations";
+  if (pathname === "/subsets") {
+    const response = jsonResponse(await subsetCatalog(env));
+    response.headers.set("Cache-Control", "max-age=0");
+    return response;
+  }
+  if (parts.length === 2 && !group) return jsonResponse({ detail: "invalid group" }, 400);
+  if (group && parts.length === 2 && request.method === "GET") {
+    const response = jsonResponse(await subsetCatalog(env, group));
+    response.headers.set("Cache-Control", "max-age=0");
+    return response;
+  }
+  if (!group || !/^subset_\d{3}$/.test(id || "")) return null;
+  const prefix = `subsets/${group}/${id}/`;
+  if (request.method === "POST" && validation) {
     if (!env.SURVEY_DB) return jsonResponse({ detail: "subset storage not configured" }, 503);
     const prior = await subsetRow(env.SURVEY_DB, id);
     if (prior) return jsonResponse({ detail: "already_validated", metrics: subsetMetrics(prior) }, 409);
     let body;
     try { body = await request.json(); } catch { return jsonResponse({ detail: "invalid json" }, 400); }
-    const images = (await subsetTree(env)).filter((x) => x.path.startsWith(`subsets/${id}/`));
+    const images = (await subsetTree(env, group)).filter((x) => x.path.startsWith(prefix) && x.path.endsWith(".jpg"));
     if (!images.length) return jsonResponse({ detail: "subset not found" }, 404);
     const selections = body?.selections;
     const imageNames = images.map((x) => baseName(x.path));
@@ -365,56 +434,32 @@ async function handleSubsets(request, env, ctx, pathname) {
       if (winner) return jsonResponse({ detail: "already_validated", metrics: subsetMetrics(winner) }, 409);
       throw new Error("subset validation insert failed");
     }
-    const validation = { subsetId: id, status: "VALIDADO", metrics, validatedAt, appVersion: body.appVersion ?? null, consentVersion: body.consentVersion ?? null };
+    const savedValidation = { subsetId: id, group, status: "VALIDADO", metrics, validatedAt, appVersion: body.appVersion ?? null, consentVersion: body.consentVersion ?? null };
     try {
       const token = subsetsTokenOf(env);
       const repo = subsetsRepoOf(env);
       await fetch(`https://huggingface.co/api/datasets/${encodePath(repo)}/commit/${encodeURIComponent(env.HF_SUBSETS_BRANCH || "main")}`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ summary: `Validacion ${id}`, operations: [{ operation: "addOrUpdate", path: `subsets/${id}/validacion.json`, content: btoa(unescape(encodeURIComponent(JSON.stringify(validation)))) }] }),
+        body: JSON.stringify({ summary: `Validacion ${group}/${id}`, operations: [{ operation: "addOrUpdate", path: `${prefix}validacion.json`, content: btoa(unescape(encodeURIComponent(JSON.stringify(savedValidation)))) }] }),
       });
     } catch {  }
     return jsonResponse({ subsetId: id, status: "VALIDATED", metrics }, 201);
   }
 
-  const tree = await subsetTree(env);
-  if (pathname === "/subsets") {
-    const ids = new Map();
-    for (const item of tree) {
-      const id = item.path.split("/")[1];
-      ids.set(id, (ids.get(id) || []).concat(item));
-    }
-    const out = [];
-    for (let n = 1; n <= 60; n++) {
-      const id = `subset_${String(n).padStart(3, "0")}`;
-      const images = ids.get(id) || [];
-      if (!images.length) continue;
-      let row = env.SURVEY_DB ? await subsetRow(env.SURVEY_DB, id) : null;
-      if (!row && tree.some((x) => x.path === `subsets/${id}/validacion.json`)) {
-        try {
-          const saved = await subsetJson(env, `subsets/${id}/validacion.json`);
-          row = { subset_id: id, ...saved.metrics, validated_at: saved.validatedAt };
-        } catch {  }
-      }
-      out.push({ id, imageCount: images.length, status: row ? "VALIDATED" : "AVAILABLE",
-        ...(row ? { metrics: subsetMetrics(row), validatedAt: row.validated_at } : {}) });
-    }
-    const response = jsonResponse(out);
-    response.headers.set("Cache-Control", "max-age=0");
-    return response;
-  }
+  if (request.method !== "GET" && request.method !== "HEAD") return null;
+  const tree = await subsetTree(env, group);
   if (file) {
-    const id = file[1], name = decodePath(file[2]);
-    const item = tree.find((x) => x.path === `subsets/${id}/${name}`);
+    const name = file;
+    const item = tree.find((x) => x.path === `${prefix}${name}` && x.path.endsWith(".jpg"));
     if (!item || name.includes("/") || name.includes("\\") || name === "." || name === "..") return jsonResponse({ detail: "subset image not found" }, 404);
     const files = [{ path: item.path }];
     return proxySubsetDownload(item.path, request, env, files);
   }
-  if (detail) {
-    const id = detail[1], images = tree.filter((x) => x.path.startsWith(`subsets/${id}/`));
+  if (parts.length === 3) {
+    const images = tree.filter((x) => x.path.startsWith(prefix) && x.path.endsWith(".jpg"));
     if (!images.length) return jsonResponse({ detail: "subset not found" }, 404);
-    return jsonResponse({ id, images: images.map((x) => ({ name: baseName(x.path), size_bytes: x.size ?? x.lfs?.size ?? null, downloadUrl: `/subsets/${id}/files/${encodeURIComponent(baseName(x.path))}` })) });
+    return jsonResponse({ id, group, images: images.map((x) => ({ name: baseName(x.path), size_bytes: x.size ?? x.lfs?.size ?? null, downloadUrl: `/subsets/${group}/${id}/files/${encodeURIComponent(baseName(x.path))}` })) });
   }
   return null;
 }
@@ -631,7 +676,7 @@ export async function handleRequest(request, env = {}, ctx) {
     });
   }
   if (!["GET", "HEAD"].includes(request.method) &&
-      !(request.method === "POST" && (path === "/survey" || /^\/subsets\/subset_\d{3}\/validations$/.test(path)))) {
+      !(request.method === "POST" && (path === "/survey" || /^\/subsets\/(EXPERIMENTAL|CONTROL)\/subset_\d{3}\/validations$/i.test(path)))) {
     return jsonResponse({ detail: "method not allowed" }, 405);
   }
 
