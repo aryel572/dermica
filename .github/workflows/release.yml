@@ -51,6 +51,13 @@ jobs:
           yes | sdkmanager --licenses >/dev/null || true
           sdkmanager "platforms;android-37.2" "platforms;android-35" "build-tools;35.0.0"
 
+      - name: Prepare React Native debug keystore
+        run: |
+          KS=apps/mobile-react-native/android/app/debug.keystore
+          if [ ! -f "$KS" ]; then
+            keytool -genkeypair -keystore "$KS" -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
       - name: Build React Native release APK
         working-directory: apps/mobile-react-native
         run: |
