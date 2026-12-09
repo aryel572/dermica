@@ -1,0 +1,104 @@
+package com.dermica.kotlin
+
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class SubsetLogicTest {
+    /**
+     * Comprueba matriz y métricas al comparar los juicios del doctor con referencia oficial.
+     * Incluye una imagen sin etiqueta de referencia para verificar exclusión y
+     * una predicción IA distinta para asegurar que no interviene en el conteo.
+     */
+    @Test fun confusionAndMetricsMatchContract() {
+        val result = SubsetLogic.metrics(listOf(
+            MetricImage("BCC", "BCC", "BCC"),
+            MetricImage("NO_BCC", "NO_BCC", "BCC"),
+            MetricImage("NO_BCC", "BCC", null),
+            MetricImage("BCC", "NO_BCC", "NO_BCC"),
+            MetricImage(null, null, "BCC")
+        ))
+        assertEquals(1, result.tp)
+        assertEquals(1, result.tn)
+        assertEquals(1, result.fp)
+        assertEquals(1, result.fn)
+        assertEquals(50.0, result.ta, 0.0)
+        assertEquals(1, result.nfs)
+        assertEquals(50.0, result.peo, 0.0)
+    }
+
+    /**
+     * Verifica precedencia de validado, historial local y disponibilidad en rótulos del catálogo.
+     * Cubre los tres estados visibles esperados y su prioridad cuando coinciden.
+     */
+    @Test fun catalogStatePrefersValidatedThenHistoryThenAvailable() {
+        assertEquals("Validado", SubsetLogic.catalogLabel("VALIDATED", true))
+        assertEquals("En tu historial", SubsetLogic.catalogLabel("AVAILABLE", true))
+        assertEquals("Disponible", SubsetLogic.catalogLabel("AVAILABLE", false))
+    }
+
+    /**
+     * Valida mapa de selección para envío y rechazo de una imagen sin etiqueta profesional.
+     * Las claves permanecen como nombres recibidos y las clases usan los valores
+     * de protocolo BCC/NO_BCC.
+     */
+    @Test fun validationSelectionsRequireEveryImageAndUseServerLabels() {
+        assertEquals(mapOf("a.jpg" to "BCC", "b.jpg" to "NO_BCC"),
+            SubsetLogic.normalizeSelections(listOf("a.jpg" to "BCC", "b.jpg" to "NO_BCC")))
+        assertThrows(IllegalArgumentException::class.java) {
+            SubsetLogic.normalizeSelections(listOf("a.jpg" to "BCC", "b.jpg" to null))
+        }
+    }
+
+    /**
+     * Comprueba probabilidad de la clase presentada y el texto de salida ausente.
+     * Incluye complementación para No-BCC y rechazo de NaN para evitar mostrar
+     * probabilidades no finitas.
+     */
+    @Test fun probableDiagnosisUsesProbabilityOfDisplayedClass() {
+        assertEquals("Es probable que sea BCC en un 80.0 %",
+            SubsetLogic.probableDiagnosisText("BCC", .8))
+        assertEquals("Es probable que sea No-BCC en un 80.0 %",
+            SubsetLogic.probableDiagnosisText("NO_BCC", .2))
+        assertEquals("Sin salida de la IA", SubsetLogic.probableDiagnosisText(null, .2))
+        assertEquals("Sin salida de la IA", SubsetLogic.probableDiagnosisText("BCC", Double.NaN))
+    }
+
+    /**
+     * Verifica que eliminar historial conserva el orden e IDs ajenos al objetivo.
+     * El caso elimina un ID intermedio de una lista ordenada.
+     */
+    @Test fun deletingHistoryEntryOnlyRemovesItsId() {
+        assertEquals(listOf(3L, 8L), SubsetLogic.historyIdsAfterDeletion(listOf(3L, 5L, 8L), 5L))
+    }
+
+    /**
+     * Comprueba elegibilidad con referencia ausente, imagen incluida y grupo vacío.
+     * Solo las imágenes con referencia exigen un diagnóstico profesional.
+     */
+    @Test fun validationAllowsExcludedButRequiresDoctorForEveryIncludedImage() {
+        assertTrue(SubsetLogic.canValidate(listOf(MetricImage(null, null, null), MetricImage("BCC", "BCC", null))))
+        assertFalse(SubsetLogic.canValidate(listOf(MetricImage("BCC", null, "BCC"))))
+        assertFalse(SubsetLogic.canValidate(emptyList()))
+    }
+
+    /**
+     * Contrasta codificación Float16 con patrones IEEE conocidos de cero y fracciones.
+     * La máscara unsigned permite comparar bits almacenados en Short sin signo.
+     */
+    @Test fun float16PackingUsesIeeeHalfKnownValues() {
+        assertEquals(0x0000, HalfPrecision.floatToHalf(0f).toInt() and 0xffff)
+        assertEquals(0x3c00, HalfPrecision.floatToHalf(1f).toInt() and 0xffff)
+        assertEquals(0xc000, HalfPrecision.floatToHalf(-2f).toInt() and 0xffff)
+        assertEquals(0x3800, HalfPrecision.floatToHalf(.5f).toInt() and 0xffff)
+    }
+
+    /**
+     * Verifica polaridad alternada del algoritmo SUS en resultados extremos.
+     * Respuestas más favorables a todas las preguntas producen 100 y las opuestas 0.
+     */
+    @Test fun susScoringUsesAlternatingPolarity() {
+        assertEquals(100, SubsetLogic.susScore(listOf(5,1,5,1,5,1,5,1,5,1)))
+        assertEquals(0, SubsetLogic.susScore(listOf(1,5,1,5,1,5,1,5,1,5)))
+    }
+}
