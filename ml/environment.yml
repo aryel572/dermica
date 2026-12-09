@@ -1,0 +1,18 @@
+name: dermica-ml
+channels:
+  - conda-forge
+  - pytorch
+  - nvidia
+dependencies:
+  - python=3.11
+  - pytorch
+  - torchvision
+  - pip
+  - pip:
+      - timm
+      - onnx
+      - onnxruntime
+      - onnxconverter-common
+      - kaggle
+      - huggingface_hub
+      - pytest
