@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "subsets": {
+    "count": 60,
+    "imagesPerSubset": 15,
+    "states": ["AVAILABLE", "IN_HISTORY", "VALIDATED"],
+    "serverStates": ["AVAILABLE", "VALIDATED"]
+  },
+  "endpoints": [
+    { "method": "GET", "path": "/subsets", "auth": false },
+    { "method": "GET", "path": "/subsets/{id}", "auth": false },
+    { "method": "GET", "path": "/subsets/{id}/files/{name}", "auth": false },
+    { "method": "POST", "path": "/subsets/{id}/validations", "auth": false }
+  ],
+  "validation": {
+    "selectionValues": ["BCC", "NO_BCC"],
+    "positiveClass": "BCC",
+    "conflictStatus": 409,
+    "conflictDetail": "already_validated"
+  },
+  "metrics": {
+    "tp": "seleccion BCC y oficial BCC",
+    "tn": "seleccion NO_BCC y oficial NO_BCC",
+    "fp": "seleccion BCC y oficial NO_BCC",
+    "fn": "seleccion NO_BCC y oficial BCC",
+    "ta": "100*(tp+tn)/(tp+tn+fp+fn)",
+    "nfs": "fp",
+    "peo": "100*fn/(tp+fn), 0 si tp+fn == 0"
+  }
+}

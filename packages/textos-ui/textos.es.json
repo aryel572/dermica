@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "iaAusente": "No tiene IA instalada",
+  "descargarIA": "Descargar IA",
+  "diagnosticoProbable": "Es probable que sea {clase} en un {porcentaje} %",
+  "participarValidacion": "Participar en validación",
+  "estadosSubconjunto": {
+    "disponible": "Disponible",
+    "enHistorial": "En tu historial",
+    "validado": "Validado"
+  },
+  "validacionEnviada": "Subconjunto validado",
+  "validacionConflicto": "Este subconjunto ya fue validado"
+}
