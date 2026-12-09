@@ -1,11 +1,8 @@
 name: Release
 
-# Builds the React Native and native Android (Kotlin) APKs on a tag push
-# (v*) or manually, and publishes them as GitHub Release assets.
-# Free tier notes: public repositories get standard Linux runners at no
-# minute cost; private repositories on the free plan include 2,000 Linux
-# minutes/month. iOS is intentionally excluded: it needs a macOS runner
-# (10x minute billing) and an Xcode project that does not exist yet.
+# Builds the native Android (Kotlin) APK on a tag push (v*) or manually and
+# publishes it as a GitHub Release asset. iOS is out of scope here: it will
+# come later through Kotlin Multiplatform and needs a macOS runner with Xcode.
 
 on:
   push:
@@ -32,13 +29,6 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Node 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: apps/mobile-react-native/package-lock.json
-
       - name: Install Android SDK packages
         run: |
           if ! command -v sdkmanager >/dev/null 2>&1; then
@@ -49,32 +39,18 @@ jobs:
             export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           fi
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-37.2" "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Prepare React Native debug keystore
-        run: |
-          KS=apps/mobile-react-native/android/app/debug.keystore
-          if [ ! -f "$KS" ]; then
-            keytool -genkeypair -keystore "$KS" -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
-          fi
-
-      - name: Build React Native release APK
-        working-directory: apps/mobile-react-native
-        run: |
-          npm ci
-          cd android && ./gradlew assembleRelease
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
       - name: Build Kotlin release APK
         working-directory: apps/mobile-android
-        run: ./gradlew assembleRelease
+        run: ./gradlew assembleRelease --console=plain
 
-      - name: Prepare release assets
+      - name: Prepare release asset
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
           mkdir -p dist
-          cp apps/mobile-react-native/android/app/build/outputs/apk/release/app-release.apk "dist/Dermica-RN-${TAG}.apk"
           cp apps/mobile-android/app/build/outputs/apk/release/app-release.apk "dist/Dermica-Android-${TAG}.apk"
           ls -lh dist
 
