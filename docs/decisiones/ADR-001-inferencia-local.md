@@ -6,12 +6,12 @@ Deducida del código existente.
 
 ## Contexto
 
-La app administra artefactos del modelo en el dispositivo y delega la inferencia al ejecutor ONNX. El Worker ofrece catálogo y descarga, mientras que el flujo de imagen única prepara la imagen en el cliente.
+La aplicación Android en Kotlin administra artefactos del modelo en el dispositivo y delega la inferencia al ejecutor ONNX. El Worker ofrece catálogo y descarga, mientras que el flujo de imagen única prepara la imagen en el cliente Android.
 
 ## Decisión observable
 
-El modelo se distribuye desde Hugging Face a través del servicio y se ejecuta localmente en el cliente móvil; no se observa un endpoint de inferencia remota de imagen única.
+El modelo se distribuye desde Hugging Face a través del Worker y se ejecuta localmente en la aplicación Android; no se observa un endpoint de inferencia remota de imagen única. `NativeEngine` verifica tamaño y SHA-256 cuando esos metadatos están disponibles, carga el archivo con ONNX Runtime y prepara la imagen como tensor FP16 de 224 × 224 píxeles.
 
 ## Consecuencias y límites
 
-La inferencia no requiere enviar la imagen individual al servicio, pero exige almacenamiento, descarga y soporte nativo compatibles. Esta decisión técnica no demuestra privacidad integral ni validez diagnóstica.
+La inferencia no requiere enviar la imagen individual al servicio, pero exige almacenamiento local, conectividad para descargar el modelo y soporte de ONNX Runtime compatible. El código usa un umbral fijo de 0,91 para clasificar BCC y normalización de canales basada en ImageNet; esas decisiones de implementación no demuestran calibración, privacidad integral ni validez diagnóstica.

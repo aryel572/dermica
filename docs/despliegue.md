@@ -23,9 +23,13 @@ El Worker guarda las métricas de validación en D1 antes de intentar actualizar
 
 La API FastAPI usa `HF_REPO_ID`, `HF_BRANCH`, `HF_MOBILE_PREFIX` y `HF_TOKEN`. Es una implementación acotada de catálogo/descarga y no reemplaza endpoints de Worker para encuestas ni subconjuntos. Al ejecutarla detrás de infraestructura externa, limite exposición según las políticas de despliegue del entorno.
 
-## Aplicación y artefactos
+## Aplicación Android y artefactos
 
-El cliente descarga el modelo desde `SERVER_BASE_URL`; asegure que esa configuración apunte al servicio y base URL correctos. Los artefactos ONNX y su manifiesto deben corresponderse. Una publicación de modelo no debe tratarse como despliegue validado solo por estar disponible para descarga.
+La aplicación Android obtiene catálogo y artefactos del Worker configurado en `NativeEngine.kt`. Publique el modelo ONNX en el prefijo móvil del repositorio que consulta el Worker y asegúrese de que sus metadatos de versión, tamaño y SHA-256 correspondan al artefacto. La app descarga el archivo a almacenamiento privado, valida tamaño/hash cuando el catálogo los proporciona, carga la sesión ONNX y conserva en DataStore la ruta y metadatos del modelo instalado. Una publicación de modelo no debe tratarse como despliegue validado solo por estar disponible para descarga.
+
+La selección de imágenes usa URI otorgadas por el selector de documentos de Android; la inferencia se ejecuta localmente. Las imágenes de subconjuntos sí se descargan desde el Worker a la caché local, y las selecciones profesionales se envían a la ruta de validación remota. El historial y la encuesta pendiente se guardan localmente en DataStore, pero el código no implementa una copia de seguridad remota del historial.
+
+Las pruebas Kotlin del módulo Android se ejecutan desde `apps/mobile-android` con `./gradlew test`. Esta instrucción describe la validación disponible en el repositorio y no implica que se haya ejecutado ni que se haya producido un artefacto de despliegue.
 
 ## Operación segura
 

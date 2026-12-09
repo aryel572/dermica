@@ -1,11 +1,10 @@
 # Dermica
 
-Dermica es un conjunto de componentes de software para apoyar el tamizaje de carcinoma basocelular (BCC) a partir de imágenes dermatoscópicas. El repositorio contiene aplicaciones móviles, servicios de catálogo y recepción de datos, contratos compartidos y herramientas de aprendizaje automático. La interfaz presenta las predicciones como apoyo y no como diagnóstico médico.
+Dermica es un conjunto de componentes de software para apoyar el tamizaje de carcinoma basocelular (BCC) a partir de imágenes dermatoscópicas. El repositorio contiene una aplicación Android nativa, servicios de catálogo y recepción de datos, contratos compartidos, conjuntos de datos y herramientas de aprendizaje automático. La interfaz presenta las predicciones como apoyo y no como diagnóstico médico.
 
 ## Componentes
 
-- `apps/mobile-react-native/`: aplicación móvil React Native que descarga el modelo ONNX, procesa imágenes localmente, conserva historial y permite participar en validaciones.
-- `apps/mobile-android/` y `apps/mobile-ios/`: elementos nativos para las plataformas móviles. Android aporta, entre otras funciones, acceso a píxeles JPEG para la inferencia.
+- `apps/mobile-android/`: aplicación Android Kotlin con interfaz Compose, descarga y ejecución local ONNX, historial y participación en validaciones.
 - `services/worker/`: servicio Cloudflare Worker para exponer el catálogo y las descargas alojadas en Hugging Face, registrar encuestas y gestionar las validaciones de subconjuntos.
 - `services/api-espejo/`: API FastAPI de catálogo y descarga que refleja parte del servicio de modelos; no implementa todas las rutas de Worker.
 - `packages/`: contrato JSON de la API y textos localizados.
@@ -17,7 +16,7 @@ Dermica es un conjunto de componentes de software para apoyar el tamizaje de car
 ## Desarrollo y validación
 
 La instalación reproducible de cada componente se hace con
-`bash scripts/setup.sh --all` (o por componente: `--ml`, `--rn`, `--android`,
+`bash scripts/setup.sh --all` (o por componente: `--ml`, `--android`,
 `--worker`, `--espejo`; `--dry-run` solo muestra el plan). El script crea
 `~/.config/dermica/project.env` desde [`.env.example`](.env.example) si no
 existe —nunca lo sobrescribe—; completa ahí tus credenciales y cárgalo con
@@ -28,14 +27,13 @@ entorno ML: se instalan con el `environment.yml` de `ml/` (Miniconda, entorno
 Las comprobaciones previstas por el proyecto, todas juntas, son:
 
 ```sh
-bash scripts/verificar-todo.sh   # RN (jest + tsc), Worker, espejo FastAPI, Android (gradle test) y ML
+bash scripts/verificar-todo.sh   # Worker, espejo FastAPI, Android (gradle test) y ML
 ```
 
 o por componente:
 
 ```sh
-cd apps/mobile-react-native && npm test && npx tsc --noEmit
-cd ../../services/worker && node --test tests/test_cloudflare_worker.mjs
+cd services/worker && node --test tests/test_cloudflare_worker.mjs
 cd ../api-espejo && python3 -m unittest discover -s tests
 cd ../../apps/mobile-android && ./gradlew test
 cd ../../ml && python3 -m unittest discover -s tests   # con el entorno dermica-ml activado

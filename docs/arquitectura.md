@@ -2,15 +2,19 @@
 
 ## Vista de componentes
 
-Dermica separa cliente móvil, catálogo/recepción, recursos compartidos y ciclo de modelo. El cliente React Native mantiene la experiencia y la inferencia ONNX en el dispositivo. Android aporta funcionalidades nativas de acceso a píxeles. iOS dispone de fuente Swift independiente. Los servicios entregan metadatos y artefactos almacenados en Hugging Face.
+Dermica se organiza en una aplicación Android nativa, servicios de catálogo y recepción, paquetes compartidos, recursos de datos y herramientas del ciclo de modelo. `apps/mobile-android` implementa en Kotlin y Jetpack Compose la experiencia móvil, la persistencia local y la inferencia ONNX en el dispositivo. Los servicios entregan metadatos y artefactos almacenados en Hugging Face.
 
-El Worker es la pieza que además recibe respuestas SUS y validaciones de subconjuntos. D1 conserva métricas y versiones de consentimiento/aplicación; Hugging Face es el origen de artefactos y subconjuntos. La escritura del archivo público de validación en Hugging Face es best-effort después de guardar D1: el Worker responde a partir de D1 aunque la publicación externa falle.
+El Worker es la pieza que además recibe respuestas SUS y validaciones de subconjuntos. D1 conserva métricas y versiones de consentimiento/aplicación; Hugging Face es el origen de artefactos y subconjuntos. La escritura del archivo público de validación en Hugging Face se intenta como operación de mejor esfuerzo después de guardar D1: el Worker responde a partir de D1 aunque la publicación externa falle.
 
-`services/api-espejo` replica el catálogo de modelos y descargas con caché en memoria, pero no las capacidades de encuesta/validación del Worker. `packages/` alberga contrato de API y textos compartidos, aunque los textos visibles también aparecen directamente en componentes.
+`services/api-espejo` replica el catálogo de modelos y descargas con caché en memoria, pero no las capacidades de encuesta/validación del Worker. `packages/` alberga contrato de API y textos compartidos, aunque los textos visibles también aparecen directamente en componentes. `datasets/` incluye la documentación y herramientas del catálogo de subconjuntos; `scripts/` prepara entornos, valida componentes y automatiza cargas de datos.
+
+## Aplicación Android
+
+`MainActivity.kt` presenta pantallas, navegación, consentimiento y coordina los flujos de imagen, subconjuntos, historial y encuesta. `NativeEngine.kt` concentra DataStore, solicitudes HTTP, administración/verificación de modelos, ejecución ONNX e historial. `SubsetLogic.kt` mantiene reglas puras para selecciones, elegibilidad, métricas y puntuación SUS; `SubsetLogicTest.kt` cubre esas reglas y la conversión FP16. La descarga e inferencia síncronas se delegan a hilos de E/S desde la interfaz.
 
 ## Flujo de inferencia
 
-1. El cliente verifica consentimiento vigente y consulta el modelo instalado.
+1. La aplicación Android verifica el consentimiento vigente y consulta el modelo instalado.
 2. Descarga de forma explícita el artefacto, valida metadatos/hash según el gestor y carga el modelo en el ejecutor.
 3. La imagen se obtiene del selector local, se normaliza y se transforma a tensor para inferencia ONNX; el resultado y su referencia local se guardan en historial.
 4. La interfaz muestra probabilidades y confianza con una advertencia de que la salida es apoyo de tamizaje, no diagnóstico.
