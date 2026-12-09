@@ -2,9 +2,9 @@
 
 ## Alcance del flujo implementado
 
-La aplicación presenta la validación de subconjuntos como participación de un profesional de salud. Obtiene del catálogo remoto imágenes numeradas, ejecuta la IA local y solicita una etiqueta BCC/No-BCC para cada imagen. El cliente envía al Worker nombres de imagen, diagnósticos seleccionados y versiones de aplicación/consentimiento. El Worker verifica que la selección corresponda exactamente a las imágenes oficiales, compara con `private/ground_truth/<id>.json` y almacena conteos/métricas.
+La aplicación presenta la validación de subconjuntos como participación de un profesional de salud. Obtiene del catálogo remoto imágenes numeradas, ejecuta la IA local en el grupo experimental y solicita una etiqueta BCC/No-BCC para cada imagen. El cliente envía al Worker el grupo, ID, nombres de imagen, diagnósticos seleccionados y versiones de aplicación/consentimiento. El Worker verifica que la selección corresponda exactamente a las imágenes oficiales, compara con `private/ground_truth/<id>.json` y almacena conteos/métricas bajo la clave compuesta `(group_name, subset_id)`.
 
-El flujo evita aceptar etiquetas omitidas o adicionales. Si el subconjunto ya tiene fila en D1, el Worker devuelve conflicto con las métricas existentes; la validación es de una sola entrada por identificador. Las imágenes con etiqueta oficial ausente se contabilizan como excluidas en el cliente, pero las validaciones remotas requieren coincidencia exacta con etiquetas oficiales para las imágenes que integran el conjunto.
+El flujo evita aceptar etiquetas omitidas o adicionales. Si ese subconjunto de ese brazo ya tiene fila en D1, el Worker devuelve conflicto con las métricas existentes; cada par grupo/ID admite una validación. Los dos brazos pueden reutilizar el mismo ID sin colisionar. Las etiquetas oficiales no salen del repositorio privado.
 
 ## Métricas observables
 

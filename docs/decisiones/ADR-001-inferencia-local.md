@@ -14,4 +14,4 @@ El modelo se distribuye desde Hugging Face a través del Worker y se ejecuta loc
 
 ## Consecuencias y límites
 
-La inferencia no requiere enviar la imagen individual al servicio, pero exige almacenamiento local, conectividad para descargar el modelo y soporte de ONNX Runtime compatible. El código usa un umbral fijo de 0,91 para clasificar BCC y normalización de canales basada en ImageNet; esas decisiones de implementación no demuestran calibración, privacidad integral ni validez diagnóstica.
+La inferencia no requiere enviar la imagen individual al servicio, pero exige almacenamiento local, conectividad para descargar el modelo y soporte de ONNX Runtime compatible. La app clasifica por argmax (probabilidad mayor), igual que la evaluación estándar; la confianza presentada es la probabilidad de esa clase. Esto no demuestra calibración, privacidad integral ni validez diagnóstica. La normalización de canales está basada en ImageNet.

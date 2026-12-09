@@ -12,20 +12,19 @@ Este runbook describe las dependencias visibles en el código. Los nombres de re
 ## D1 y Worker
 
 1. Cree la base D1 y enlácela con el nombre `SURVEY_DB`.
-2. Aplique las definiciones de `services/worker/schema/survey.sql` y `services/worker/schema_subsets.sql` al entorno objetivo; confirme que corresponden al esquema que usa `src/index.js`.
-3. Configure variables no secretas en `wrangler.toml` o en configuración de entorno Cloudflare, y secretos mediante el mecanismo de secretos de Cloudflare.
-4. Revise `services/worker/scripts/deploy.sh` y despliegue con el entorno previsto.
-5. Verifique `/health`, catálogo `/models`, versiones `/versions`, catálogo `/subsets` y una ruta de descarga. Pruebe `/survey` y validaciones solo con datos sintéticos y base de pruebas.
+2. Para una base nueva, aplique `services/worker/schema/survey.sql` y `services/worker/schema_subsets.sql`. En una base existente, el directorio `services/worker/migrations/` es la fuente de verdad: `0001_initial.sql` registra el esquema anterior y `0002_subset_validation_groups.sql` cambia la clave a `(group_name, subset_id)` y clasifica los IDs históricos por rango. Las filas fuera de esos rangos quedan en `LEGACY` y el Worker las usa como respaldo.
+3. Antes de actualizar, `services/worker/scripts/deploy.sh` exporta la D1 remota a `~/.config/dermica/backups/` con permisos privados. También muestra el estado de migraciones y consulta `d1 migrations apply`; Wrangler conserva su registro de migraciones, toma una copia de seguridad al aplicar y revierte una migración fallida. No ejecutes el archivo SQL manualmente ni elimines el registro `d1_migrations`.
+4. El mismo script despliega inmediatamente el Worker tras migrar. Si prefieres separar fases, usa desde `services/worker/` `npx wrangler d1 migrations list dermica-survey --remote`, inspecciona el plan, aplica con `npx wrangler d1 migrations apply dermica-survey --remote` y ejecuta `npx wrangler deploy` enseguida.
+5. El script conserva el inventario de versiones previo en el directorio privado de respaldos. Si hay que revertir, restaura la D1 con Time Travel y luego vuelve al Worker anterior con `npx wrangler rollback <VERSION_ID>`. Si se restaura el SQL exportado en una D1 nueva, actualiza el binding `SURVEY_DB` para apuntar a esa base y vuelve a desplegar el código anterior como una versión nueva. `wrangler rollback` no restaura el estado D1 ni cambia sus bindings.
+6. El smoke test del script consulta `/health`, `/versions/latest`, sigue la redirección Hugging Face y descarga una porción con rango desde `/mobile/models/latest/download`, revisa `/subsets/EXPERIMENTAL` y `/subsets/CONTROL`, y confirma que un grupo inválido devuelve 400. No envía validaciones de prueba a producción. Para probar escrituras, usa una D1 local con datos sintéticos y `wrangler d1 execute --local`.
 
-El Worker guarda las métricas de validación en D1 antes de intentar actualizar `subsets/<id>/validacion.json` en Hugging Face. La escritura externa puede fallar sin invalidar la respuesta guardada en D1; opere y audite ambas fuentes si se requiere consistencia.
-
-## API espejo opcional
-
-La API FastAPI usa `HF_REPO_ID`, `HF_BRANCH`, `HF_MOBILE_PREFIX` y `HF_TOKEN`. Es una implementación acotada de catálogo/descarga y no reemplaza endpoints de Worker para encuestas ni subconjuntos. Al ejecutarla detrás de infraestructura externa, limite exposición según las políticas de despliegue del entorno.
+El Worker guarda las métricas bajo la clave `(group_name, subset_id)` en D1 antes de intentar actualizar `subsets/<GROUP>/<id>/validacion.json` en Hugging Face. La escritura externa puede fallar sin invalidar la respuesta guardada en D1; opere y audite ambas fuentes si se requiere consistencia.
 
 ## Aplicación Android y artefactos
 
-La aplicación Android obtiene catálogo y artefactos del Worker configurado en `NativeEngine.kt`. Publique el modelo ONNX en el prefijo móvil del repositorio que consulta el Worker y asegúrese de que sus metadatos de versión, tamaño y SHA-256 correspondan al artefacto. La app descarga el archivo a almacenamiento privado, valida tamaño/hash cuando el catálogo los proporciona, carga la sesión ONNX y conserva en DataStore la ruta y metadatos del modelo instalado. Una publicación de modelo no debe tratarse como despliegue validado solo por estar disponible para descarga.
+La aplicación Android obtiene catálogo y artefactos del Worker configurado en `NativeEngine.kt`. Publique `model.onnx` junto a `model_manifest.json` en el mismo commit bajo el prefijo móvil. Desde `ml/`, `PYTHONPATH=src python -m dermica_ml.publicar_mobile` valida nombre, `fp16_accepted`, SHA-256 de 64 caracteres y tamaño sin escribir al repo; agregue `--publish` para enviar la pareja en un único commit. El manifiesto debe declarar el SHA-256 y tamaño del ONNX final. La app prefiere el digest del manifiesto, usa el del catálogo como respaldo y continúa con aviso si ambos faltan o no son válidos. Conserva la ruta y metadatos del modelo instalado en DataStore. Una publicación no equivale a validación clínica.
+
+Las métricas de umbral del manifiesto ML son diagnósticos de entrenamiento/exportación. Android clasifica por argmax de las dos probabilidades y no lee ese bloque.
 
 La selección de imágenes usa URI otorgadas por el selector de documentos de Android; la inferencia se ejecuta localmente. Las imágenes de subconjuntos sí se descargan desde el Worker a la caché local, y las selecciones profesionales se envían a la ruta de validación remota. El historial y la encuesta pendiente se guardan localmente en DataStore, pero el código no implementa una copia de seguridad remota del historial.
 

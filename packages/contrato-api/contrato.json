@@ -1,20 +1,44 @@
 {
-  "version": 1,
+  "version": 2,
+  "service": "Cloudflare Worker",
+  "models": {
+    "mobilePrefix": "mobile",
+    "downloadableExtensions": [".onnx", ".json"],
+    "primaryExtension": ".onnx",
+    "manifestFile": "model_manifest.json",
+    "runtimeClassification": "argmax"
+  },
   "subsets": {
     "count": 60,
+    "groups": ["EXPERIMENTAL", "CONTROL"],
     "imagesPerSubset": 15,
     "states": ["AVAILABLE", "IN_HISTORY", "VALIDATED"],
-    "serverStates": ["AVAILABLE", "VALIDATED"]
+    "serverStates": ["AVAILABLE", "VALIDATED"],
+    "imagePath": "subsets/{group}/{id}/{name}",
+    "groundTruthPath": "private/ground_truth/{id}.json",
+    "validationIdentity": ["group", "id"]
   },
   "endpoints": [
+    { "method": "GET", "path": "/health", "auth": false },
+    { "method": "GET", "path": "/models", "auth": false },
+    { "method": "GET", "path": "/models/{path}", "auth": false },
+    { "method": "GET", "path": "/versions", "auth": false },
+    { "method": "GET", "path": "/versions/latest", "auth": false },
+    { "method": "GET", "path": "/mobile/models/latest", "auth": false },
+    { "method": "GET", "path": "/download/latest", "auth": false },
+    { "method": "GET", "path": "/mobile/models/latest/download", "auth": false },
+    { "method": "GET", "path": "/download/{path}", "auth": false },
     { "method": "GET", "path": "/subsets", "auth": false },
-    { "method": "GET", "path": "/subsets/{id}", "auth": false },
-    { "method": "GET", "path": "/subsets/{id}/files/{name}", "auth": false },
-    { "method": "POST", "path": "/subsets/{id}/validations", "auth": false }
+    { "method": "GET", "path": "/subsets/{group}", "auth": false },
+    { "method": "GET", "path": "/subsets/{group}/{id}", "auth": false },
+    { "method": "GET", "path": "/subsets/{group}/{id}/files/{name}", "auth": false },
+    { "method": "POST", "path": "/subsets/{group}/{id}/validations", "auth": false },
+    { "method": "POST", "path": "/survey", "auth": false }
   ],
   "validation": {
     "selectionValues": ["BCC", "NO_BCC"],
     "positiveClass": "BCC",
+    "identity": ["group", "subset_id"],
     "conflictStatus": 409,
     "conflictDetail": "already_validated"
   },
@@ -26,5 +50,11 @@
     "ta": "100*(tp+tn)/(tp+tn+fp+fn)",
     "nfs": "fp",
     "peo": "100*fn/(tp+fn), 0 si tp+fn == 0"
+  },
+  "survey": {
+    "scores": 10,
+    "scoreRange": [1, 5],
+    "successStatus": 201,
+    "anonymousName": null
   }
 }

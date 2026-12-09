@@ -6,7 +6,7 @@ Dermica se organiza en una aplicación Android nativa, servicios de catálogo y 
 
 El Worker es la pieza que además recibe respuestas SUS y validaciones de subconjuntos. D1 conserva métricas y versiones de consentimiento/aplicación; Hugging Face es el origen de artefactos y subconjuntos. La escritura del archivo público de validación en Hugging Face se intenta como operación de mejor esfuerzo después de guardar D1: el Worker responde a partir de D1 aunque la publicación externa falle.
 
-`services/api-espejo` replica el catálogo de modelos y descargas con caché en memoria, pero no las capacidades de encuesta/validación del Worker. `packages/` alberga contrato de API y textos compartidos, aunque los textos visibles también aparecen directamente en componentes. `datasets/` incluye la documentación y herramientas del catálogo de subconjuntos; `scripts/` prepara entornos, valida componentes y automatiza cargas de datos.
+`packages/` alberga contrato de API y textos compartidos, aunque los textos visibles también aparecen directamente en componentes. `datasets/` incluye la documentación y herramientas del catálogo de subconjuntos; `scripts/` prepara entornos, valida componentes y automatiza cargas de datos. El Worker es el único backend del repositorio y concentra catálogo, descargas, encuestas y validaciones.
 
 ## Aplicación Android
 
@@ -23,7 +23,7 @@ Las imágenes individuales no se envían al Worker por el flujo de inferencia ob
 
 ## Flujo de datos ML
 
-`ml/src/dermica_ml/datos.py` valida el CSV, hashes, rutas, recuentos y separación de subconjuntos antes de crear enlaces simbólicos para entrenamiento/validación. `entrenar.py` entrena ConvNeXt-Tiny y guarda checkpoint/manifest; `evaluar.py` mide clasificación; `exportar_fp16.py` exporta ONNX y compara métricas con límites absolutos.
+`ml/src/dermica_ml/datos.py` valida el CSV vigente de Kaggle, hashes, rutas, recuentos y separación por lesión antes de crear enlaces simbólicos para entrenamiento/validación. Los subconjuntos de participación están en HF y no entran al pipeline ML. `entrenar.py` entrena ConvNeXt-Tiny; `evaluar.py` mide clasificación por argmax; `exportar_fp16.py` exporta ONNX, compara métricas con límites absolutos y registra tamaño/SHA-256 para verificar el artefacto publicado.
 
 ## Límites
 

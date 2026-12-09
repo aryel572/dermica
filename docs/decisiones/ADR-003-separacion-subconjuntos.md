@@ -6,12 +6,12 @@ Deducida de la validación de datos.
 
 ## Contexto
 
-El preparador de datos valida conjuntos `train`, `val` y `subset`, exige ausencia de solapamiento de archivos y claves de lesión, y genera enlaces de entrenamiento solo para filas que no son `subset`.
+La versión vigente de Kaggle contiene solo `train` y `val`. Los 60 subconjuntos de participación y la verdad oficial están en el dataset privado de Hugging Face; el Worker consulta esa verdad y las apps no la descargan.
 
 ## Decisión observable
 
-Los subconjuntos destinados a participación/validación se mantienen fuera del directorio de entrenamiento y validación preparado.
+El pipeline ML prepara únicamente filas `train` y `val` de Kaggle. No descarga ni añade imágenes o etiquetas de subconjuntos al conjunto de entrenamiento.
 
 ## Consecuencias y límites
 
-La separación reduce contaminación directa entre los subconjuntos catalogados y las particiones de entrenamiento observadas. No prueba por sí sola independencia estadística, representatividad ni ausencia de duplicados externos.
+La separación reduce contaminación directa con los subconjuntos remotos. La coincidencia de IDs y hashes del snapshot actual no demuestra independencia estadística, representatividad ni validez clínica.
