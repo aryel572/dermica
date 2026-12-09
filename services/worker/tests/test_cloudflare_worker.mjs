@@ -3,6 +3,16 @@ import assert from "node:assert/strict";
 
 import worker, { buildVersions, isListedPath } from "../src/index.js";
 
+function mockCache() {
+  const entries = new Map();
+  globalThis.caches = { default: {
+    async match(key) { return entries.get(String(key.url))?.clone(); },
+    async put(key, response) { entries.set(String(key.url), response.clone()); },
+    async delete(key) { return entries.delete(String(key.url)); },
+  } };
+  return entries;
+}
+
 const ENV = {
   HF_TOKEN: "tok-test",
   HF_REPO_ID: "aryel572/repo-models",
@@ -238,7 +248,7 @@ test("subsets: catálogo, manifiesto privado y proxy de imagen", async () => {
       : new Response("bytes", { status: 206, headers: { "Content-Range": "bytes 0-4/20" } });
     throw new Error(`unexpected fetch ${u}`);
   };
-  const env = { ...ENV, HF_SUBSETS_TOKEN: "subset-secret", SURVEY_DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) } };
+  const env = { ...ENV, HF_SUBSETS_TOKEN: "subset-secret", SURVEY_DB: { prepare: () => ({ bind: () => ({ first: async () => null }), all: async () => ({ results: [] }) }) } };
   const catalog = await worker.fetch(new Request("http://w/subsets/experimental"), env);
   assert.equal(catalog.headers.get("cache-control"), "max-age=0");
   assert.deepEqual((await catalog.json()).map(x => [x.id, x.group]), [["subset_001", "EXPERIMENTAL"]]);
@@ -277,7 +287,7 @@ test("subsets: validación calcula métricas, inserta y publica una sola vez", a
     if (u.includes("/api/datasets/") && u.includes("/commit/")) { pushes++; pushed = JSON.parse(init.body); return Response.json({ ok: true }); }
     throw new Error(`unexpected fetch ${u}`);
   };
-  const db = { prepare(sql) { return { bind(...args) { return sql.startsWith("SELECT")
+  const db = { prepare(sql) { return { all: async () => ({ results: row ? [row] : [] }), bind(...args) { return sql.startsWith("SELECT")
     ? { first: async () => row }
     : { run: async () => { row = { subset_id: args[0], tp: args[1], tn: args[2], fp: args[3], fn: args[4], ta: args[5], nfs: args[6], peo: args[7], validated_at: args[8] }; } }; } }; } };
   const env = { ...ENV, HF_SUBSETS_TOKEN: "subset-secret", SURVEY_DB: db };
@@ -299,4 +309,64 @@ test("subsets: validación calcula métricas, inserta y publica una sola vez", a
   row = null;
   const incomplete = await worker.fetch(new Request("http://w/subsets/CONTROL/subset_031/validations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ selections: {} }) }), env);
   assert.equal(incomplete.status, 400);
+});
+
+test("subsets: el catálogo responde 304 cuando el ETag coincide", async () => {
+  const tree = [{ type: "file", path: "subsets/EXPERIMENTAL/subset_001/ISIC_0.jpg", size: 10 }];
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/tree/")) return Response.json(tree);
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  const env = { ...ENV, SURVEY_DB: { prepare: () => ({ all: async () => ({ results: [] }) }) } };
+  const first = await worker.fetch(new Request("http://w/subsets/EXPERIMENTAL"), env);
+  assert.equal(first.status, 200);
+  const etag = first.headers.get("etag");
+  assert.ok(etag);
+  const second = await worker.fetch(new Request("http://w/subsets/EXPERIMENTAL", { headers: { "If-None-Match": etag } }), env);
+  assert.equal(second.status, 304);
+  assert.equal(second.headers.get("etag"), etag);
+});
+
+test("subsets: archivo va directo a HF, mapea 404 y cachea redirect; catálogo SWR", async () => {
+  const entries = mockCache();
+  const originalNow = Date.now;
+  let now = 100000, treeCalls = 0, hfCalls = 0;
+  Date.now = () => now;
+  const env = { ...ENV, HF_SUBSETS_REPO_ID: "aryel572/dermica-subconjuntos" };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/tree/")) { treeCalls++; return Response.json([{ type: "file", path: "subsets/EXPERIMENTAL/subset_001/a.jpg" }]); }
+    if (u.includes("/resolve/")) { hfCalls++; return new Response(null, { status: 302, headers: { Location: "https://cdn.test/signed" } }); }
+    throw new Error(`unexpected fetch ${u}`);
+  };
+  try {
+    const imageUrl = "http://w/subsets/EXPERIMENTAL/subset_001/files/a.jpg";
+    assert.equal((await worker.fetch(new Request(imageUrl), env)).status, 302);
+    assert.equal(treeCalls, 0);
+    assert.equal((await worker.fetch(new Request(imageUrl), env)).headers.get("location"), "https://cdn.test/signed");
+    assert.equal(hfCalls, 1);
+
+    globalThis.fetch = async (url) => String(url).includes("/resolve/")
+      ? new Response("missing", { status: 404 })
+      : (() => { throw new Error(`unexpected fetch ${url}`); })();
+    assert.equal((await worker.fetch(new Request("http://w/subsets/EXPERIMENTAL/subset_001/files/missing.jpg"), env)).status, 404);
+
+    let dbReads = 0;
+    env.SURVEY_DB = { prepare: () => ({ all: async () => { dbReads++; return { results: [] }; } }) };
+    const catalogUrl = "http://w/subsets/EXPERIMENTAL";
+    globalThis.fetch = async (url) => String(url).includes("/tree/")
+      ? Response.json([{ type: "file", path: "subsets/EXPERIMENTAL/subset_001/a.jpg" }])
+      : (() => { throw new Error(`unexpected fetch ${url}`); })();
+    await worker.fetch(new Request(catalogUrl), env);
+    const key = "https://dermica-cache.local/subsets-catalog/EXPERIMENTAL";
+    const cached = JSON.parse((await entries.get(key).text()));
+    assert.equal(cached.body.includes("subset_001"), true);
+    entries.set(key, new Response(JSON.stringify({ ...cached, timestamp: now - 40000 })));
+    now += 40000;
+    const waits = [];
+    const stale = await worker.fetch(new Request(catalogUrl), env, { waitUntil(p) { waits.push(p); } });
+    assert.equal(stale.status, 200);
+    await Promise.all(waits);
+    assert.equal(dbReads, 2);
+  } finally { Date.now = originalNow; delete globalThis.caches; }
 });

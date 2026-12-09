@@ -280,19 +280,35 @@ function idOfPath(path) { return path.split("/")[2]; }
 
 /**
  * Recupera el árbol remoto y conserva solo imágenes JPG y manifiestos permitidos
- * dentro de los grupos EXPERIMENTAL/CONTROL. Añade autorización opcional, falla
- * ante respuestas HTTP no exitosas y, si se indica `group`, limita el resultado
- * a ese grupo. Un repositorio sin archivos coincidentes produce una lista vacía.
+ * dentro de los grupos EXPERIMENTAL/CONTROL. Usa la Cache API (60 s) para no
+ * volver a descargar y parsear el árbol en cada petición, añade autorización
+ * opcional, falla ante respuestas HTTP no exitosas y, si se indica `group`,
+ * limita el resultado a ese grupo. Un repositorio sin archivos coincidentes
+ * produce una lista vacía.
  */
-async function subsetTree(env, group) {
-  const headers = {};
-  if (subsetsTokenOf(env)) headers.Authorization = `Bearer ${subsetsTokenOf(env)}`;
-  const url = `https://huggingface.co/api/datasets/${encodePath(subsetsRepoOf(env))}/tree/${encodeURIComponent(env.HF_SUBSETS_BRANCH || "main")}/subsets?recursive=true`;
-  const res = await fetch(url, { headers });
-  if (!res.ok) throw new Error(`HF subsets tree ${res.status}`);
-  return (await res.json()).filter((x) => x.type === "file" &&
-    /^subsets\/(EXPERIMENTAL|CONTROL)\/subset_\d{3}\/(?:[^/]+\.jpg|validacion\.json)$/i.test(x.path) &&
-    (!group || groupOfPath(x.path).toUpperCase() === group));
+async function subsetTree(env, group, ctx) {
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const cacheKey = new Request(`https://dermica-cache.local/hf-subsets-tree/${encodePath(subsetsRepoOf(env))}/${encodeURIComponent(env.HF_SUBSETS_BRANCH || "main")}`);
+  let files = null;
+  if (cache) {
+    const hit = await cache.match(cacheKey);
+    if (hit) files = await hit.json();
+  }
+  if (files === null) {
+    const headers = {};
+    if (subsetsTokenOf(env)) headers.Authorization = `Bearer ${subsetsTokenOf(env)}`;
+    const url = `https://huggingface.co/api/datasets/${encodePath(subsetsRepoOf(env))}/tree/${encodeURIComponent(env.HF_SUBSETS_BRANCH || "main")}/subsets?recursive=true`;
+    const res = await fetch(url, { headers });
+    if (!res.ok) throw new Error(`HF subsets tree ${res.status}`);
+    files = (await res.json()).filter((x) => x.type === "file" &&
+      /^subsets\/(EXPERIMENTAL|CONTROL)\/subset_\d{3}\/(?:[^/]+\.jpg|validacion\.json)$/i.test(x.path));
+    if (cache) {
+      const stored = new Response(JSON.stringify(files), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=60" } });
+      if (ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, stored));
+      else await cache.put(cacheKey, stored);
+    }
+  }
+  return group ? files.filter((x) => groupOfPath(x.path).toUpperCase() === group) : files;
 }
 
 /**
@@ -301,8 +317,9 @@ async function subsetTree(env, group) {
  * cuando no hay fila. Cada elemento incluye su grupo y sus métricas si ya fue
  * validado; los subconjuntos sin imágenes no aparecen.
  */
-async function subsetCatalog(env, group) {
-  const tree = await subsetTree(env, group);
+async function subsetCatalog(env, group, ctx) {
+  const tree = await subsetTree(env, group, ctx);
+  const rows = env.SURVEY_DB ? await subsetRows(env.SURVEY_DB) : new Map();
   const byKey = new Map();
   for (const item of tree) {
     const key = `${groupOfPath(item.path)}/${idOfPath(item.path)}`;
@@ -314,7 +331,7 @@ async function subsetCatalog(env, group) {
     const [groupName, id] = key.split("/");
     const images = items.filter((x) => x.path.endsWith(".jpg"));
     if (!images.length) continue;
-    let row = env.SURVEY_DB ? await subsetRow(env.SURVEY_DB, id) : null;
+    let row = rows.get(id) || null;
     if (!row) {
       const marker = items.find((x) => x.path.endsWith("validacion.json"));
       if (marker) {
@@ -337,6 +354,17 @@ async function subsetCatalog(env, group) {
  */
 function subsetRow(db, id) {
   return db.prepare("SELECT subset_id, tp, tn, fp, fn, ta, nfs, peo, validated_at FROM subset_validations WHERE subset_id = ?").bind(id).first();
+}
+
+/**
+ * Carga en una sola consulta todas las validaciones registradas y las indexa
+ * por identificador. Evita una consulta a D1 por cada subconjunto al construir
+ * el catálogo (30 por grupo, 60 para el catálogo combinado) manteniendo el
+ * mismo formato de fila que `subsetRow`.
+ */
+async function subsetRows(db) {
+  const result = await db.prepare("SELECT subset_id, tp, tn, fp, fn, ta, nfs, peo, validated_at FROM subset_validations").all();
+  return new Map((result?.results || []).map((row) => [row.subset_id, row]));
 }
 
 /**
@@ -363,6 +391,79 @@ async function subsetJson(env, path) {
 }
 
 /**
+ * Hash FNV-1a de 32 bits en hexadecimal, usado como ETag opaco y barato de
+ * comparar. No es un hash criptográfico: solo detecta cambios del cuerpo para
+ * permitir respuestas 304 sin reenviar el JSON.
+ */
+function weakEtag(body) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < body.length; i++) {
+    hash ^= body.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `"${hash.toString(16)}"`;
+}
+
+/**
+ * Devuelve una respuesta JSON con ETag y soporte de If-None-Match: si el cliente
+ * ya tiene ese cuerpo responde 304 sin payload. Conserva `max-age=0` para que el
+ * cliente revalide en vez de servir datos de catálogo obsoletos.
+ */
+function etagResponse(request, body) {
+  const etag = weakEtag(body);
+  const headers = { "Content-Type": "application/json", ETag: etag, "Cache-Control": "max-age=0" };
+  if (request.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers });
+  return new Response(body, { headers });
+}
+
+/**
+ * Construye (o reutiliza) el catálogo de un grupo y lo cachea 30 s en la Cache
+ * API. Evita repetir la descarga del árbol y las consultas a D1 en entradas
+ * seguidas a la pantalla de participación; la validación invalida estas claves.
+ */
+async function cachedCatalog(request, env, ctx, group) {
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const key = new Request(`https://dermica-cache.local/subsets-catalog/${group || "ALL"}`);
+  let body = null;
+  const refresh = async () => {
+    const freshBody = JSON.stringify(await subsetCatalog(env, group, ctx));
+    if (cache) await cache.put(key, new Response(JSON.stringify({ timestamp: Date.now(), body: freshBody }), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=60" } }));
+    return freshBody;
+  };
+  if (cache) {
+    const hit = await cache.match(key);
+    if (hit) {
+      const stored = await hit.json();
+      const age = Date.now() - stored.timestamp;
+      if (age < 30000) body = stored.body;
+      else if (age <= 60000) {
+        body = stored.body;
+        const work = refresh();
+        if (ctx?.waitUntil) ctx.waitUntil(work);
+        else await work;
+      }
+    }
+  }
+  if (body === null) {
+    body = await refresh();
+  }
+  return etagResponse(request, body);
+}
+
+/**
+ * Invalida el catálogo de ambos grupos y el árbol remoto tras registrar una
+ * validación, para que la siguiente consulta refleje el estado VALIDATED sin
+ * esperar al TTL. Es best-effort: sin Cache API disponible no hace nada.
+ */
+async function invalidateSubsetCache(env) {
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  if (!cache) return;
+  const keys = ["ALL", "EXPERIMENTAL", "CONTROL"].map((g) => new Request(`https://dermica-cache.local/subsets-catalog/${g}`));
+  keys.push(new Request(`https://dermica-cache.local/hf-subsets-tree/${encodePath(subsetsRepoOf(env))}/${encodeURIComponent(env.HF_SUBSETS_BRANCH || "main")}`));
+  await Promise.all(keys.map((k) => cache.delete(k)));
+}
+
+/**
  * Atiende catálogo, detalle, descarga y envío de validaciones de subconjuntos.
  * Para escrituras valida cuerpo, cobertura exacta de imágenes y verdad oficial,
  * calcula matriz de confusión, inserta una sola validación en D1 y luego intenta
@@ -376,17 +477,9 @@ async function handleSubsets(request, env, ctx, pathname) {
   const id = parts.length > 2 ? parts[2] : null;
   const file = parts.length === 5 && parts[3] === "files" ? parts[4] : null;
   const validation = parts.length === 4 && parts[3] === "validations";
-  if (pathname === "/subsets") {
-    const response = jsonResponse(await subsetCatalog(env));
-    response.headers.set("Cache-Control", "max-age=0");
-    return response;
-  }
+  if (pathname === "/subsets") return cachedCatalog(request, env, ctx, null);
   if (parts.length === 2 && !group) return jsonResponse({ detail: "invalid group" }, 400);
-  if (group && parts.length === 2 && request.method === "GET") {
-    const response = jsonResponse(await subsetCatalog(env, group));
-    response.headers.set("Cache-Control", "max-age=0");
-    return response;
-  }
+  if (group && parts.length === 2 && request.method === "GET") return cachedCatalog(request, env, ctx, group);
   if (!group || !/^subset_\d{3}$/.test(id || "")) return null;
   const prefix = `subsets/${group}/${id}/`;
   if (request.method === "POST" && validation) {
@@ -395,7 +488,7 @@ async function handleSubsets(request, env, ctx, pathname) {
     if (prior) return jsonResponse({ detail: "already_validated", metrics: subsetMetrics(prior) }, 409);
     let body;
     try { body = await request.json(); } catch { return jsonResponse({ detail: "invalid json" }, 400); }
-    const images = (await subsetTree(env, group)).filter((x) => x.path.startsWith(prefix) && x.path.endsWith(".jpg"));
+    const images = (await subsetTree(env, group, ctx)).filter((x) => x.path.startsWith(prefix) && x.path.endsWith(".jpg"));
     if (!images.length) return jsonResponse({ detail: "subset not found" }, 404);
     const selections = body?.selections;
     const imageNames = images.map((x) => baseName(x.path));
@@ -444,22 +537,22 @@ async function handleSubsets(request, env, ctx, pathname) {
         body: JSON.stringify({ summary: `Validacion ${group}/${id}`, operations: [{ operation: "addOrUpdate", path: `${prefix}validacion.json`, content: btoa(unescape(encodeURIComponent(JSON.stringify(savedValidation)))) }] }),
       });
     } catch {  }
+    if (ctx?.waitUntil) ctx.waitUntil(invalidateSubsetCache(env));
+    else await invalidateSubsetCache(env);
     return jsonResponse({ subsetId: id, status: "VALIDATED", metrics }, 201);
   }
 
   if (request.method !== "GET" && request.method !== "HEAD") return null;
-  const tree = await subsetTree(env, group);
   if (file) {
     const name = file;
-    const item = tree.find((x) => x.path === `${prefix}${name}` && x.path.endsWith(".jpg"));
-    if (!item || name.includes("/") || name.includes("\\") || name === "." || name === "..") return jsonResponse({ detail: "subset image not found" }, 404);
-    const files = [{ path: item.path }];
-    return proxySubsetDownload(item.path, request, env, files);
+    if (!/^[^/\\]+\.jpg$/i.test(name) || name === "." || name === "..") return jsonResponse({ detail: "subset image not found" }, 404);
+    return proxySubsetDownload(`${prefix}${name}`, request, env);
   }
+  const tree = await subsetTree(env, group, ctx);
   if (parts.length === 3) {
     const images = tree.filter((x) => x.path.startsWith(prefix) && x.path.endsWith(".jpg"));
     if (!images.length) return jsonResponse({ detail: "subset not found" }, 404);
-    return jsonResponse({ id, group, images: images.map((x) => ({ name: baseName(x.path), size_bytes: x.size ?? x.lfs?.size ?? null, downloadUrl: `/subsets/${group}/${id}/files/${encodeURIComponent(baseName(x.path))}` })) });
+    return etagResponse(request, JSON.stringify({ id, group, images: images.map((x) => ({ name: baseName(x.path), size_bytes: x.size ?? x.lfs?.size ?? null, downloadUrl: `/subsets/${group}/${id}/files/${encodeURIComponent(baseName(x.path))}` })) }));
   }
   return null;
 }
@@ -471,16 +564,25 @@ async function handleSubsets(request, env, ctx, pathname) {
  * almacenar el cuerpo en memoria y limita los encabezados reenviados.
  */
 async function proxySubsetDownload(path, request, env) {
-
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const redirectKey = new Request(`https://dermica-cache.local/hf-subsets-redirect/${encodePath(path)}`);
+  if (cache) {
+    const hit = await cache.match(redirectKey);
+    if (hit) {
+      const stored = await hit.json();
+      if (Date.now() - stored.timestamp < 60000) return new Response(null, { status: 302, headers: { Location: stored.location, "Access-Control-Allow-Origin": "*" } });
+    }
+  }
   const headers = {};
   if (subsetsTokenOf(env)) headers.Authorization = `Bearer ${subsetsTokenOf(env)}`;
   for (const name of ["range", "if-range"]) if (request.headers.get(name)) headers[name] = request.headers.get(name);
   const upstream = await fetch(`https://huggingface.co/datasets/${encodePath(subsetsRepoOf(env))}/resolve/${encodeURIComponent(env.HF_SUBSETS_BRANCH || "main")}/${encodePath(path)}`, { headers, redirect: "manual", method: request.method });
   if (upstream.status >= 300 && upstream.status < 400) {
     const location = upstream.headers.get("location"); upstream.body?.cancel().catch(() => {});
+    if (cache && location) await cache.put(redirectKey, new Response(JSON.stringify({ timestamp: Date.now(), location }), { headers: { "Cache-Control": "max-age=60" } }));
     return new Response(null, { status: 302, headers: { ...(location ? { Location: location } : {}), "Access-Control-Allow-Origin": "*" } });
   }
-  if (upstream.status >= 400) { upstream.body?.cancel().catch(() => {}); return jsonResponse({ detail: "upstream download failed" }, 502); }
+  if (upstream.status >= 400) { upstream.body?.cancel().catch(() => {}); return jsonResponse({ detail: upstream.status === 404 ? "subset image not found" : "upstream download failed" }, upstream.status === 404 ? 404 : 502); }
   const out = new Headers();
   for (const name of ["content-type", "content-length", "content-range", "accept-ranges"]) if (upstream.headers.get(name)) out.set(name, upstream.headers.get(name));
   out.set("Cache-Control", "public, max-age=300, stale-while-revalidate=3600");
