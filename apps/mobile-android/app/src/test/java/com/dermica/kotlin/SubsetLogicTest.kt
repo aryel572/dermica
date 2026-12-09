@@ -10,6 +10,106 @@ import org.junit.Test
  * sin depender de red, almacenamiento Android, modelo ni datos clínicos externos.
  */
 class SubsetLogicTest {
+    @Test fun historyPredictionReadsDirectProbabilitiesAndSupportsOldRows() {
+        val current = SubsetLogic.historyPrediction("BCC", .12, .88, .88)
+        assertEquals("NO_BCC", current.label)
+        assertEquals(.12, current.bccProbability!!, 0.0)
+        assertEquals(.88, current.noBccProbability!!, 0.0)
+        assertEquals(.88, current.confidence!!, 0.0)
+
+        val old = SubsetLogic.historyPrediction("NO_BCC", .2, null, null)
+        assertEquals("NO_BCC", old.label)
+        assertEquals(.2, old.bccProbability!!, 0.0)
+        assertEquals(.8, old.noBccProbability!!, 0.0)
+        assertEquals(.8, old.confidence!!, 0.0)
+
+        val probabilityOnly = SubsetLogic.historyPrediction(null, .73, null, null)
+        assertEquals("BCC", probabilityOnly.label)
+        assertEquals(.73, probabilityOnly.confidence!!, 0.0)
+    }
+
+    @Test fun historyWithoutProbabilityKeepsOnlySavedLabelAndInvalidHasNoOutput() {
+        val old = SubsetLogic.historyPrediction("BCC", null, null, null)
+        assertEquals("BCC", old.label)
+        assertFalse(old.invalid)
+        assertFalse(old.hasProbabilities)
+        assertNull(old.confidence)
+
+        val empty = SubsetLogic.historyPrediction(null, null, null, null)
+        assertNull(empty.label)
+        assertFalse(empty.invalid)
+
+        val invalid = SubsetLogic.historyPrediction("INVALID", .9, .1, .9)
+        assertEquals("INVALID", invalid.label)
+        assertTrue(invalid.invalid)
+        assertFalse(invalid.hasProbabilities)
+        assertNull(invalid.confidence)
+    }
+
+    @Test fun modelDigestPrefersValidManifestAndFallsBackToCatalog() {
+        val manifest = "a".repeat(64)
+        val catalog = "b".repeat(64)
+        assertEquals(manifest, SubsetLogic.resolveModelDigest(manifest, catalog, null, null))
+        assertEquals(catalog, SubsetLogic.resolveModelDigest("bad", "0", catalog, null))
+        assertEquals("c".repeat(64), SubsetLogic.resolveModelDigest(null, null, "invalid", "c".repeat(64)))
+        assertNull(SubsetLogic.resolveModelDigest("bad", null, null, "also-bad"))
+    }
+
+    @Test fun historicalSubsetGroupUsesOfficialIdRanges() {
+        assertEquals("EXPERIMENTAL", SubsetLogic.groupForSubsetId("subset_001"))
+        assertEquals("EXPERIMENTAL", SubsetLogic.groupForSubsetId("subset_030"))
+        assertEquals("CONTROL", SubsetLogic.groupForSubsetId("subset_031"))
+        assertEquals("CONTROL", SubsetLogic.groupForSubsetId("subset_060"))
+        assertNull(SubsetLogic.groupForSubsetId("subset_000"))
+        assertNull(SubsetLogic.groupForSubsetId("subset_061"))
+    }
+
+    @Test fun legacySubsetCacheMovesToGroupSpecificPath() {
+        val root = java.nio.file.Files.createTempDirectory("dermica-subsets-test").toFile()
+        try {
+            val legacy = java.io.File(root, "subsets/subset_001").apply { mkdirs() }
+            val cachedImage = java.io.File(legacy, "0-ISIC_1.jpg").apply { writeText("cached") }
+            val oldPath = cachedImage.absolutePath
+            assertTrue(SubsetLogic.migrateLegacySubsetCache(root, "EXPERIMENTAL", "subset_001"))
+            val targetImage = java.io.File(root, "subsets/experimental/subset_001/0-ISIC_1.jpg")
+            assertTrue(targetImage.isFile)
+            assertEquals("cached", targetImage.readText())
+            assertEquals(targetImage.canonicalFile, SubsetLogic.resolveMigratedCacheFile(root, "EXPERIMENTAL", "subset_001", oldPath))
+            assertNull(SubsetLogic.resolveMigratedCacheFile(root, "EXPERIMENTAL", "subset_001", "/tmp/not-a-subset-image.jpg"))
+            assertFalse(cachedImage.exists())
+            assertFalse(legacy.exists())
+            assertFalse(SubsetLogic.migrateLegacySubsetCache(root, "EXPERIMENTAL", "subset_001"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun deletingSubsetCacheCleansGroupedAndLegacyLayoutsEvenWithoutGroup() {
+        val root = java.nio.file.Files.createTempDirectory("dermica-subsets-delete-test").toFile()
+        try {
+            val id = "subset_999"
+            val paths = listOf(
+                java.io.File(root, "subsets/experimental/$id"),
+                java.io.File(root, "subsets/control/$id"),
+                java.io.File(root, "subsets/$id"),
+            )
+            paths.forEach { java.io.File(it, "cached.jpg").apply { parentFile?.mkdirs(); writeText("cache") } }
+            assertTrue(SubsetLogic.deleteSubsetCache(root, "unknown", id))
+            assertTrue(paths.none { it.exists() })
+
+            val knownId = "subset_001"
+            val experimental = java.io.File(root, "subsets/experimental/$knownId").apply { mkdirs() }
+            val legacy = java.io.File(root, "subsets/$knownId").apply { mkdirs() }
+            val otherGroup = java.io.File(root, "subsets/control/$knownId").apply { mkdirs() }
+            assertTrue(SubsetLogic.deleteSubsetCache(root, null, knownId))
+            assertFalse(experimental.exists())
+            assertFalse(legacy.exists())
+            assertTrue(otherGroup.exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     /**
      * Comprueba matriz y métricas al comparar los juicios del doctor con referencia oficial.
      * Incluye una imagen sin etiqueta de referencia para verificar exclusión y

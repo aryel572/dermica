@@ -148,10 +148,45 @@ object NativeEngine {
         http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) error("El servidor respondió con un error (código ${response.code}).")
             val json = JSONObject(response.body?.string() ?: error("Respuesta vacía del servidor."))
-            val primary = json.getJSONObject("primary")
-            val digest = json.optString("float16_sha256").takeIf { it.isNotBlank() }
-                ?: json.optString("sha256").takeIf { it.isNotBlank() }
-            return ModelRelease(json.getString("version"), primary.getString("path"), primary.optLong("size_bytes").takeIf { primary.has("size_bytes") && !primary.isNull("size_bytes") }, digest)
+            val primary = json.optJSONObject("primary") ?: error("El catálogo no publicó la ruta ONNX primaria.")
+            val path = primary.optString("path").takeIf { it.isNotBlank() }
+                ?: error("El catálogo no publicó la ruta ONNX primaria.")
+            val directory = path.substringBeforeLast('/', "")
+            var manifest = JSONObject()
+            val files = json.optJSONArray("files")
+            val manifestPath = files?.let { listed ->
+                (0 until listed.length()).map { listed.optJSONObject(it)?.optString("path").orEmpty() }
+                    .firstOrNull { it == "$directory/model_manifest.json" }
+            }
+            if (manifestPath != null) {
+                val encodedManifest = manifestPath.split('/').joinToString("/") {
+                    java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20")
+                }
+                try {
+                    http.newCall(Request.Builder().url("$SERVER/download/$encodedManifest").get().build()).execute().use { manifestResponse ->
+                        if (!manifestResponse.isSuccessful) error("HTTP ${manifestResponse.code}")
+                        manifest = JSONObject(manifestResponse.body?.string() ?: error("empty manifest"))
+                    }
+                } catch (e: Exception) {
+                    Log.w("DermicaONNX", "No se pudo leer el manifiesto del modelo; se probará el digest del catálogo.", e)
+                }
+            } else {
+                Log.w("DermicaONNX", "La versión no lista model_manifest.json; se probará el digest del catálogo.")
+            }
+            val digest = SubsetLogic.resolveModelDigest(
+                manifest.optString("float16_sha256").takeIf { it != "null" },
+                manifest.optString("sha256").takeIf { it != "null" },
+                SubsetLogic.validSha256(json.optString("float16_sha256"))
+                    ?: SubsetLogic.validSha256(primary.optString("float16_sha256")),
+                SubsetLogic.validSha256(json.optString("sha256"))
+                    ?: SubsetLogic.validSha256(primary.optString("sha256")),
+            )
+            if (digest == null) Log.w("DermicaONNX", "Sin SHA-256 válido en manifiesto ni catálogo; la descarga seguirá sin verificación por hash.")
+            return ModelRelease(
+                json.optString("version").takeIf { it.isNotBlank() } ?: path.substringBeforeLast('/', path), path,
+                primary.optLong("size_bytes").takeIf { primary.has("size_bytes") && !primary.isNull("size_bytes") },
+                digest,
+            )
         }
     }
 
@@ -211,6 +246,7 @@ object NativeEngine {
      */
     suspend fun subset(context: Context, group: String, id: String): RemoteSubsetManifest {
         require(group == "EXPERIMENTAL" || group == "CONTROL")
+        SubsetLogic.migrateLegacySubsetCache(context.cacheDir, group, id)
         val key = manifestCacheKey(group, id)
         val entry = SubsetLogic.parseCache(context.engineStore.data.first()[key])
         val now = System.currentTimeMillis()
@@ -230,6 +266,30 @@ object NativeEngine {
             context.engineStore.edit { it[key] = SubsetLogic.cacheJson(now, response.header("ETag"), body) }
             return manifest
         }
+    }
+
+    /** Migra caché y file:// URIs de un evento pendiente del layout plano al del grupo. */
+    suspend fun migratePendingSubsetCache(context: Context, event: JSONObject): Boolean {
+        val subsetId = event.optString("subsetId").takeIf { it.isNotBlank() && it != "null" } ?: return false
+        val eventGroup = event.optString("group").takeIf { it == "EXPERIMENTAL" || it == "CONTROL" }
+        val group = eventGroup ?: SubsetLogic.groupForSubsetId(subsetId) ?: return false
+        val moved = SubsetLogic.migrateLegacySubsetCache(context.cacheDir, group, subsetId)
+        val historyId = event.optLong("id")
+        if (historyId > 0) mutateSubset(context, historyId) { storedEvent ->
+            val images = storedEvent.optJSONArray("images") ?: return@mutateSubset
+            for (index in 0 until images.length()) {
+                val image = images.getJSONObject(index)
+                val rawUri = image.optString("uri").takeIf { it.isNotBlank() && it != "null" } ?: continue
+                val uri = runCatching { Uri.parse(rawUri) }.getOrNull() ?: continue
+                if (uri.scheme != "file") continue
+                val uriPath = uri.path ?: continue
+                val relocated = runCatching {
+                    SubsetLogic.resolveMigratedCacheFile(context.cacheDir, group, subsetId, uriPath)
+                }.getOrNull() ?: continue
+                image.put("uri", Uri.fromFile(relocated).toString())
+            }
+        }
+        return moved
     }
 
     private fun parseManifest(id: String, body: String): RemoteSubsetManifest {
@@ -257,7 +317,7 @@ object NativeEngine {
             val entry = SubsetLogic.InferenceCache(json.getLong("size"), json.getString("sha256"),
                 json.getString("verdict"), json.getDouble("bcc"), json.getDouble("noBcc"))
             if (!SubsetLogic.inferenceCacheMatches(entry, file.length(), imageSha256(file))) null
-            else Prediction(entry.verdict, maxOf(entry.bcc, entry.noBcc), entry.bcc, entry.noBcc)
+            else Prediction(if (entry.bcc >= entry.noBcc) "BCC" else "NO_BCC", maxOf(entry.bcc, entry.noBcc), entry.bcc, entry.noBcc)
         }.getOrNull()
     }
 
@@ -272,8 +332,8 @@ object NativeEngine {
      * disponible, copia en streaming y devuelve el archivo. Una descarga fallida
      * puede dejar un archivo parcial que será sobrescrito en el siguiente intento.
      */
-    fun downloadSubsetImage(context: Context, subsetId: String, index: Int, name: String, downloadUrl: String): File {
-        val file = subsetImageFile(context, subsetId, index, name)
+    fun downloadSubsetImage(context: Context, group: String, subsetId: String, index: Int, name: String, downloadUrl: String): File {
+        val file = subsetImageFile(context, group, subsetId, index, name)
         if (file.isFile && file.length() > 0) return file
         val url = "$SERVER${if (downloadUrl.startsWith("/")) "" else "/"}$downloadUrl"
         http.newCall(Request.Builder().url(url).get().build()).execute().use { response ->
@@ -289,8 +349,11 @@ object NativeEngine {
      * Sustituye caracteres no permitidos en ID/nombre y verifica el padre
      * canónico para evitar traversal; el archivo puede no existir todavía.
      */
-    fun subsetImageFile(context: Context, subsetId: String, index: Int, name: String): File {
-        val subsetDirectory = File(context.cacheDir, "subsets/${subsetId.replace(Regex("[^a-zA-Z0-9._-]"), "_")}").apply { mkdirs() }
+    fun subsetImageFile(context: Context, group: String, subsetId: String, index: Int, name: String): File {
+        require(group == "EXPERIMENTAL" || group == "CONTROL")
+        SubsetLogic.migrateLegacySubsetCache(context.cacheDir, group, subsetId)
+        val groupDirectory = group.lowercase()
+        val subsetDirectory = File(context.cacheDir, "subsets/$groupDirectory/${subsetId.replace(Regex("[^a-zA-Z0-9._-]"), "_")}").apply { mkdirs() }
         val safeName = name.substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "image" }
         val file = File(subsetDirectory, "$index-$safeName")
         require(file.canonicalFile.parentFile == subsetDirectory.canonicalFile) { "Nombre de imagen no válido." }
@@ -443,8 +506,10 @@ object NativeEngine {
             val now = System.currentTimeMillis()
             val item = JSONObject().put("kind", "image").put("id", now).put("createdAt", now)
                 .put("imageName", name ?: JSONObject.NULL).put("imageUri", uri ?: JSONObject.NULL)
-                .put("verdict", prediction?.verdict ?: "INVALID").put("confidence", prediction?.confidence ?: 0.0)
-                .put("rawProbability", prediction?.bcc ?: 0.0)
+                .put("verdict", prediction?.verdict ?: "INVALID")
+                .put("confidence", prediction?.confidence ?: JSONObject.NULL)
+                .put("rawProbability", prediction?.bcc ?: JSONObject.NULL)
+                .put("noBccProbability", prediction?.noBcc ?: JSONObject.NULL)
             if (error != null) item.put("error", error)
             val next = org.json.JSONArray().put(item)
             for (i in 0 until items.length()) next.put(items.getJSONObject(i))
@@ -520,6 +585,12 @@ object NativeEngine {
         return id
     }
 
+    /** Borra caché agrupada y plana tras cerrar una validación, incluso si falta el grupo. */
+    private fun deleteSubsetCache(context: Context, event: JSONObject) {
+        val subsetId = event.optString("subsetId").takeIf { it.isNotBlank() && it != "null" } ?: return
+        SubsetLogic.deleteSubsetCache(context.cacheDir, event.optString("group"), subsetId)
+    }
+
     /**
      * Marca un evento local como validado tras una respuesta remota y aplica métricas recibidas.
      * Las selecciones se emparejan por nombre; métricas nulas dejan los conteos
@@ -584,9 +655,7 @@ object NativeEngine {
      */
     suspend fun validatePendingSubset(context: Context, historyId: Long): SubsetMetrics {
         require(canValidateSubset(context, historyId)) { "Selecciona el diagnóstico del médico para todas las imágenes." }
-        subsetEvent(context, historyId)?.optString("subsetId")?.takeIf { it.isNotBlank() }?.let {
-            File(context.cacheDir, "subsets/${it.replace(Regex("[^a-zA-Z0-9._-]"), "_")}").deleteRecursively()
-        }
+        subsetEvent(context, historyId)?.let { deleteSubsetCache(context, it) }
         var metrics = SubsetMetrics(0, 0, 0, 0, 0.0, 0, 0.0)
         mutateSubset(context, historyId) { event ->
             val images = event.getJSONArray("images")
@@ -681,7 +750,7 @@ object NativeEngine {
     /**
      * Decodifica imagen desde URI, la normaliza a 224×224 y ejecuta inferencia ONNX.
      * Requiere sesión ya cargada y URI legible; usa muestreo para limitar memoria,
-     * prepara tensor NCHW FP16 y softmax estable. Aplica umbral fijo 0,91 a BCC.
+     * prepara tensor NCHW FP16 y softmax estable. Clasifica por la probabilidad mayor.
      * Los fallos de decodificación/preprocesamiento/inferencia se registran y
      * propagan; el bitmap escalado se libera en finally.
      */
@@ -714,7 +783,8 @@ object NativeEngine {
                     val e1 = kotlin.math.exp((second - max).toDouble())
                     val bcc = e0 / (e0 + e1)
                     Log.i("DermicaONNX", "image=${uri.lastPathSegment} logitBCC=$first logitNoBCC=$second pBCC=$bcc")
-                    return Prediction(if (bcc >= .91) "BCC" else "NO_BCC", bcc, bcc, e1 / (e0 + e1))
+                    val noBcc = e1 / (e0 + e1)
+                    return Prediction(if (bcc >= noBcc) "BCC" else "NO_BCC", maxOf(bcc, noBcc), bcc, noBcc)
                 }
             }
         } catch (e: Exception) {

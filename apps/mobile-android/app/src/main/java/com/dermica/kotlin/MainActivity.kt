@@ -264,9 +264,17 @@ class MainActivity : ComponentActivity() {
                                  try {
                                      val pending = (0 until history.length()).map { history.getJSONObject(it) }.firstOrNull {
                                          it.optString("kind") == "subset" && it.optString("status") == "PENDING" &&
-                                             it.optString("subsetId") == subset.id && it.optString("group") == subset.group
+                                             it.optString("subsetId") == subset.id &&
+                                             (it.optString("group").takeIf { group -> group == "EXPERIMENTAL" || group == "CONTROL" }
+                                                 ?: SubsetLogic.groupForSubsetId(it.optString("subsetId"))) == subset.group
                                      }
-                                     if (pending != null) { validationId = pending.optLong("id"); navigate("Validation"); return@launch }
+                                     if (pending != null) {
+                                         withContext(Dispatchers.IO) { NativeEngine.migratePendingSubsetCache(activity, pending) }
+                                         history = NativeEngine.getHistory(activity)
+                                         validationId = pending.optLong("id")
+                                         navigate("Validation")
+                                         return@launch
+                                     }
                                      val group = subset.group
                                       val manifest = withContext(Dispatchers.IO) { NativeEngine.subset(activity, group, subset.id) }
                                      if (group == "EXPERIMENTAL" && modelStatus != "READY") error("Descarga la IA antes de iniciar la validación.")
@@ -275,11 +283,11 @@ class MainActivity : ComponentActivity() {
                                         var imageUri = ""
                                         try {
                                             val file = withContext(Dispatchers.IO) {
-                                                NativeEngine.subsetImageFile(activity, subset.id, index, image.name)
+                                                NativeEngine.subsetImageFile(activity, group, subset.id, index, image.name)
                                             }
                                             imageUri = Uri.fromFile(file).toString()
                                             val downloaded = withContext(Dispatchers.IO) {
-                                                NativeEngine.downloadSubsetImage(activity, subset.id, index, image.name, image.downloadUrl)
+                                                NativeEngine.downloadSubsetImage(activity, group, subset.id, index, image.name, image.downloadUrl)
                                             }
                                              if (group == "CONTROL") {
                                                  images += SubsetImage("${subset.id}:$index:${image.name}", image.name, imageUri, null, null)
@@ -323,8 +331,12 @@ class MainActivity : ComponentActivity() {
                                             val image = images.getJSONObject(i)
                                             image.optString("name") to image.optString("doctorDiagnosis").takeUnless { it == "null" }
                                         })
+                                        val subsetId = event.getString("subsetId")
+                                        val group = event.optString("group").takeIf { it == "EXPERIMENTAL" || it == "CONTROL" }
+                                            ?: SubsetLogic.groupForSubsetId(subsetId)
+                                            ?: error("No se pudo determinar el grupo de este subconjunto histórico.")
                                         val response = withContext(Dispatchers.IO) {
-                                            NativeEngine.submitSubsetValidation(event.optString("group", "EXPERIMENTAL"), event.getString("subsetId"), selections, "0.0.1", CONSENT_VERSION)
+                                            NativeEngine.submitSubsetValidation(group, subsetId, selections, BuildConfig.VERSION_NAME, CONSENT_VERSION)
                                         }
                                         if (response.status == 400) error("La selección no cubre correctamente todas las imágenes.")
                                         if (response.status != 201 && response.status != 409) error(response.detail ?: "No se pudo enviar la validación. Comprueba tu conexión.")
@@ -357,7 +369,7 @@ class MainActivity : ComponentActivity() {
                                 .put("anonymous", anonymous)
                                 .put("scores", org.json.JSONArray(scores))
                                 .put("triggerType", triggerType)
-                                .put("appVersion", "0.0.1")
+                                .put("appVersion", BuildConfig.VERSION_NAME)
                                 .put("consentVersion", CONSENT_VERSION)
                             try {
                                 withContext(Dispatchers.IO) { NativeEngine.submitSurvey(activity, payload) }
@@ -390,11 +402,11 @@ private val consent = listOf(
     "CONSTANCIA DE AUTORIZACIÓN PARA EL USO DE LA APLICACIÓN DE APOYO AL TAMIZAJE DE CARCINOMA BASOCELULAR" to listOf("Por medio de la presente, la persona usuaria declara que ha leído íntegramente esta constancia, que comprende su contenido y que acepta sus términos en los siguientes alcances. Si no está de acuerdo con alguno de ellos, deberá seleccionar la opción de no aceptación y no podrá utilizar la aplicación."),
     "I. Objeto y naturaleza de la aplicación" to listOf("La aplicación es una herramienta tecnológica de apoyo al tamizaje de imágenes dermatoscópicas, orientada a la detección sugestiva de carcinoma basocelular (BCC). Su finalidad es apoyar el trabajo del personal de salud y la investigación sobre usabilidad de sistemas de apoyo diagnóstico. La aplicación no emite diagnósticos, no sustituye la valoración de un profesional de la salud y no constituye, por sí misma, una indicación terapéutica."),
     "II. Uso exclusivamente médico y responsabilidad profesional" to listOf("Los resultados mostrados por la aplicación tienen carácter orientativo y deben ser interpretados por personal sanitario capacitado, en conjunto con la historia clínica, la exploración física y los estudios complementarios que correspondan. Ninguna conducta clínica deberá adoptarse únicamente con fundamento en la salida de esta herramienta. Ante cualquier hallazgo dudoso o preocupante, la persona usuaria deberá acudir a un especialista.", "Como todo sistema de apoyo, la aplicación puede producir resultados incorrectos, tanto falsos positivos como falsos negativos. Su uso no reemplaza el juicio clínico profesional ni los métodos diagnósticos establecidos."),
-    "III. Tratamiento de las imágenes: procesamiento local" to listOf("Las imágenes dermatoscópicas seleccionadas o capturadas por la persona usuaria se procesan íntegramente dentro del dispositivo. Las imágenes no se envían a ningún servidor en línea ni se transfieren a terceros en ningún momento.", "La única comunicación con el servidor consiste en la descarga previa de la IA de apoyo, cuando la persona usuaria la solicita expresamente, y en el envío de las respuestas del cuestionario de usabilidad, en los términos del numeral siguiente. Las imágenes permanecen en el almacenamiento local del dispositivo y solo se conservan en el historial de la aplicación en ese mismo equipo, salvo que la persona usuaria decida compartirlas por medios ajenos a la aplicación."),
-    "IV. Encuesta de usabilidad y datos personales" to listOf("Después de la primera evaluación realizada con la aplicación, se solicita responder un cuestionario de usabilidad de diez preguntas, con escala de 1 a 5. La persona participante podrá registrar su nombre o participar de forma anónima. En caso de anonimato, sus respuestas no podrán asociarse a su identidad.", "Únicamente se transmitirán y almacenarán los siguientes datos: el nombre, solo si la persona decide proporcionarlo; la condición de participación anónima o identificada; las diez respuestas del cuestionario; la fecha y hora de envío; el tipo de evaluación realizada; y la versión de la aplicación y de esta constancia. Dichos datos se almacenarán en un servicio de base de datos en la nube, con acceso restringido al equipo investigador, y se destinarán exclusivamente al análisis de usabilidad en un grupo reducido de participantes, estimado en treinta personas.", "Los datos recopilados no serán vendidos ni cedidos a terceros con fines comerciales. Los resultados del estudio se presentarán de forma agregada y sin datos que permitan la identificación directa de las personas participantes, salvo autorización expresa en contrario."),
+    "III. Tratamiento de las imágenes: procesamiento local" to listOf("Las imágenes individuales seleccionadas por la persona usuaria se procesan en el dispositivo y no se cargan al servidor por el flujo de inferencia.", "Cuando se participa en una validación de subconjuntos, la aplicación descarga las imágenes del repositorio de estudio y las conserva temporalmente en la caché local. La aplicación no vuelve a enviar esos archivos de imagen, pero sí transmite al servidor el identificador del subconjunto, los nombres de archivo y las etiquetas BCC/No-BCC seleccionadas por el profesional para calcular las métricas."),
+    "IV. Encuesta de usabilidad y datos personales" to listOf("Después de la primera evaluación realizada con la aplicación, se solicita responder un cuestionario de usabilidad de diez preguntas, con escala de 1 a 5. La persona participante podrá registrar su nombre o participar de forma anónima. En caso de anonimato, sus respuestas no podrán asociarse a su identidad.", "La encuesta transmite el nombre solo si la persona decide proporcionarlo, la condición de anonimato, las diez respuestas, fecha y hora, tipo de evaluación, y versiones de aplicación y consentimiento. La validación remota transmite, además, el identificador del subconjunto, nombres de archivo y selecciones profesionales; el Worker los compara con las etiquetas oficiales privadas y conserva las métricas agregadas y versiones de aplicación/consentimiento. Estos datos se almacenan en servicios en la nube para el análisis del estudio.", "Los datos recopilados no serán vendidos ni cedidos a terceros con fines comerciales. Los resultados del estudio se presentarán de forma agregada y sin datos que permitan la identificación directa de las personas participantes, salvo autorización expresa en contrario."),
     "V. Voluntariedad, derechos y conservación de los datos" to listOf("La participación en la encuesta es voluntaria. Quien decide no completarla puede cerrar la aplicación en cualquier momento, en cuyo caso no se enviará ninguna respuesta y los datos ingresados en el formulario local serán descartados.", "Quien haya enviado el cuestionario con su nombre podrá ejercer sus derechos de acceso, rectificación, cancelación y oposición escribiendo a los autores de la aplicación por los canales previstos. Si la participación fue anónima, al no existir vínculo con la identidad, no será posible localizar ni eliminar registros individuales.", "Los datos se conservarán durante el plazo necesario para cumplir la finalidad del estudio desde la finalización del estudio y, vencido ese plazo, serán eliminados de forma segura."),
     "VI. Limitaciones de la herramienta" to listOf("La aplicación constituye un prototipo de investigación y no es un dispositivo médico certificado. No ha sido validada para reemplazar métodos diagnósticos establecidos, como la dermatoscopia especializada o el estudio histopatológico, ni para su uso autónomo sin supervisión profesional. La IA de apoyo fue desarrollada con conjuntos de imágenes de referencia, por lo que su desempeño puede variar en poblaciones, equipos de captura o condiciones distintas de las evaluadas en el estudio."),
-    "VII. Declaración de aceptación" to listOf("Al marcar la casilla de lectura y pulsar «Acepto», la persona usuaria declara que ha leído y comprendido la totalidad de esta constancia; que entiende que la aplicación es exclusivamente de apoyo al tamizaje y no un diagnóstico; que comprende que sus imágenes se procesan únicamente en el dispositivo y no se envían a servidores en línea; y que autoriza el envío y almacenamiento de las respuestas del cuestionario de usabilidad en los términos descritos, cuando decida completarlo."),
+    "VII. Declaración de aceptación" to listOf("Al marcar la casilla de lectura y pulsar «Acepto», la persona usuaria declara que ha leído y comprendido la totalidad de esta constancia; que entiende que la aplicación es exclusivamente de apoyo al tamizaje y no un diagnóstico; que las imágenes individuales se procesan localmente, mientras que las imágenes de subconjuntos se descargan desde el repositorio del estudio y sus nombres y selecciones profesionales se envían al Worker para calcular métricas; y que autoriza el envío y almacenamiento de las respuestas del cuestionario de usabilidad en los términos descritos, cuando decida completarlo."),
     "Autores de la aplicación" to listOf("MEZA CORDOVA ARYEL ORLANDO", "MUGA PONCE FRANCO NICOLAS")
 )
 
@@ -601,12 +613,25 @@ private val consent = listOf(
                     IconButton(onClick = { deleteEntryId = item.optLong("id") }) { DermicaIcon("delete", c.error, 22.dp) }
                 }
                 if (item.optString("kind") == "image") {
+                    val historyPrediction = SubsetLogic.historyPrediction(
+                        item.optString("verdict").takeUnless { it.isBlank() || it == "null" },
+                        (item.opt("rawProbability") as? Number)?.toDouble(),
+                        (item.opt("noBccProbability") as? Number)?.toDouble(),
+                        (item.opt("confidence") as? Number)?.toDouble(),
+                    )
+                    val verdict = historyPrediction.label ?: "UNKNOWN"
                     Row(Modifier.fillMaxWidth().clickable { expanded[key] = !open }, verticalAlignment = Alignment.CenterVertically) {
                         val uri = item.optString("imageUri").takeIf { it.isNotBlank() && it != "null" }
                         if (uri != null) UriPreview(Uri.parse(uri), Modifier.size(56.dp), true)
                         Column(Modifier.weight(1f).padding(start = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Body(c, item.optString("imageName", "Imagen"), size = 18)
-                                    Body(c, when (item.optString("verdict")) { "BCC" -> "BCC"; "INVALID" -> "No válida"; else -> "No-BCC" }, if (item.optString("verdict") == "NO_BCC") c.success else c.error)
+                            val verdictText = when (verdict) {
+                                "BCC" -> if (historyPrediction.hasProbabilities) "BCC" else "BCC (sin probabilidad guardada)"
+                                "NO_BCC" -> if (historyPrediction.hasProbabilities) "No-BCC" else "No-BCC (sin probabilidad guardada)"
+                                else -> "Sin salida"
+                            }
+                            Body(c, verdictText,
+                                when (verdict) { "BCC" -> c.error; "NO_BCC" -> c.success; else -> c.variant })
                             Body(c, java.text.DateFormat.getDateTimeInstance().format(java.util.Date(item.optLong("createdAt"))), c.variant, 12)
                         }
                         DermicaIcon(if (open) "expand-less" else "expand-more", c.primary, 24.dp)
@@ -617,13 +642,20 @@ private val consent = listOf(
                             UriPreview(Uri.parse(uri), Modifier.fillMaxWidth().height(240.dp), false)
                             IconButton(onClick = { inspectionUri = uri }) { DermicaIcon("visibility", c.primary, 24.dp) }
                         }
-                        if (item.optString("verdict") == "INVALID") {
+                        if (historyPrediction.invalid) {
                             Body(c, "Imagen no válida: la IA no pudo procesarla como dermoscópica.")
                             Body(c, item.optString("error"), c.variant)
+                        } else if (!historyPrediction.hasProbabilities && historyPrediction.label != null) {
+                            Body(c, "Etiqueta guardada; no se almacenaron probabilidades para esta evaluación.", c.variant)
+                        } else if (!historyPrediction.hasProbabilities) {
+                            Body(c, "No hay etiqueta ni probabilidades guardadas para esta evaluación.", c.variant)
                         } else {
-                            Body(c, "Confianza: ${"%.1f".format(item.optDouble("confidence")*100)} %")
-                            Body(c, "Probabilidad BCC: ${"%.1f".format(item.optDouble("rawProbability")*100)} %")
-                            Body(c, "Probabilidad No-BCC: ${"%.1f".format((1-item.optDouble("rawProbability"))*100)} %")
+                            val bcc = historyPrediction.bccProbability!!
+                            val noBcc = historyPrediction.noBccProbability!!
+                            val confidence = historyPrediction.confidence!!
+                            Body(c, "Confianza: ${"%.1f".format(confidence*100)} %")
+                            Body(c, "Probabilidad BCC: ${"%.1f".format(bcc*100)} %")
+                            Body(c, "Probabilidad No-BCC: ${"%.1f".format(noBcc*100)} %")
                         }
                     }
                 } else {

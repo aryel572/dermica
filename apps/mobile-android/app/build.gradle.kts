@@ -7,6 +7,7 @@ plugins {
 android {
     namespace = "com.dermica.kotlin"
     compileSdk = 35
+    buildFeatures { buildConfig = true }
     defaultConfig {
         applicationId = "com.dermica.kotlin"
         minSdk = 24
