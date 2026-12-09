@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import worker, { buildVersions, isListedPath } from "../src/index.js";
+import worker, { buildVersions, fetchTreePages, isListedPath, nextTreePageUrl } from "../src/index.js";
 
 function mockCache() {
   const entries = new Map();
@@ -28,6 +28,28 @@ const TREE = [
   { type: "file", path: "mobile/v1/epoch010.pt", size: 445449383 },
   { type: "folder", path: "mobile/v1", size: null },
 ];
+
+test("HF tree pagination parses rel=next and accepts only the same host and path", () => {
+  const base = "https://huggingface.co/api/datasets/owner/repo/tree/main/subsets?recursive=true&limit=1000";
+  const next = "https://huggingface.co/api/datasets/owner/repo/tree/main/subsets?recursive=true&limit=1000&cursor=abc";
+  assert.equal(nextTreePageUrl(`<${next}>; rel=\"next\"`, base, base), next);
+  assert.equal(nextTreePageUrl(`<${next}>; rel=\"prev\"`, base, base), null);
+  assert.throws(() => nextTreePageUrl("<https://evil.example/tree>; rel=\"next\"", base, base), /Invalid Hugging Face/);
+  assert.throws(() => nextTreePageUrl("</other/path?cursor=x>; rel=\"next\"", base, base), /Invalid Hugging Face/);
+});
+
+test("HF tree pagination fails on loops without repeating requests", async () => {
+  const base = "https://huggingface.co/api/datasets/owner/repo/tree/main/subsets?recursive=true&limit=1000";
+  let requests = 0;
+  const fakeFetch = async () => {
+    requests++;
+    return new Response(JSON.stringify([{ type: "file", path: "subsets/a.jpg" }]), {
+      headers: { Link: `<${base}>; rel=\"next\"` },
+    });
+  };
+  await assert.rejects(fetchTreePages(base, {}, "test", fakeFetch), /pagination loop/);
+  assert.equal(requests, 1);
+});
 
 /**
  * Sustituye fetch global por respuestas deterministas para árbol y descarga HF.
@@ -288,8 +310,8 @@ test("subsets: validación calcula métricas, inserta y publica una sola vez", a
     throw new Error(`unexpected fetch ${u}`);
   };
   const db = { prepare(sql) { return { all: async () => ({ results: row ? [row] : [] }), bind(...args) { return sql.startsWith("SELECT")
-    ? { first: async () => row }
-    : { run: async () => { row = { subset_id: args[0], tp: args[1], tn: args[2], fp: args[3], fn: args[4], ta: args[5], nfs: args[6], peo: args[7], validated_at: args[8] }; } }; } }; } };
+    ? { first: async () => row?.subset_id === args[0] && (row?.group_name === args[1] || row?.group_name === "LEGACY") ? row : null }
+    : { run: async () => { row = { group_name: args[0], subset_id: args[1], tp: args[2], tn: args[3], fp: args[4], fn: args[5], ta: args[6], nfs: args[7], peo: args[8], validated_at: args[9] }; } }; } }; } };
   const env = { ...ENV, HF_SUBSETS_TOKEN: "subset-secret", SURVEY_DB: db };
   const selections = { "ISIC_C.jpg": "BCC" };
   const request = () => new Request("http://w/subsets/CONTROL/subset_031/validations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ selections }) });
@@ -309,6 +331,37 @@ test("subsets: validación calcula métricas, inserta y publica una sola vez", a
   row = null;
   const incomplete = await worker.fetch(new Request("http://w/subsets/CONTROL/subset_031/validations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ selections: {} }) }), env);
   assert.equal(incomplete.status, 400);
+});
+
+test("subsets: las filas LEGACY aparecen validadas y bloquean un segundo POST", async () => {
+  const row = { group_name: "LEGACY", subset_id: "subset_001", tp: 1, tn: 0, fp: 0, fn: 0, ta: 100, nfs: 0, peo: 0, validated_at: "2026-01-01T00:00:00Z" };
+  const tree = [{ type: "file", path: "subsets/EXPERIMENTAL/subset_001/ISIC_C.jpg", size: 10 }];
+  let inserts = 0;
+  globalThis.fetch = async (url) => String(url).includes("/tree/")
+    ? Response.json(tree)
+    : (() => { throw new Error(`unexpected fetch ${url}`); })();
+  const env = {
+    ...ENV,
+    SURVEY_DB: {
+      prepare(sql) {
+        if (sql.startsWith("SELECT") && !sql.includes("group_name IN")) {
+          return { all: async () => ({ results: [row] }) };
+        }
+        return { bind(...args) {
+          assert.deepEqual(args, ["subset_001", "EXPERIMENTAL", "EXPERIMENTAL"]);
+          return { first: async () => row };
+        }, run: async () => { inserts++; } };
+      },
+    },
+  };
+  const catalog = await worker.fetch(new Request("http://w/subsets/EXPERIMENTAL"), env);
+  assert.equal((await catalog.json())[0].status, "VALIDATED");
+  const response = await worker.fetch(new Request("http://w/subsets/EXPERIMENTAL/subset_001/validations", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ selections: { "ISIC_C.jpg": "BCC" } }),
+  }), env);
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).detail, "already_validated");
+  assert.equal(inserts, 0);
 });
 
 test("subsets: el catálogo responde 304 cuando el ETag coincide", async () => {

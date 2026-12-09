@@ -13,6 +13,8 @@ const DOWNLOADABLE = new Set([".onnx", ".json"]);
 const PRIMARY_PRIORITY = { ".onnx": 1 };
 const CHECKPOINT_RE = /^epoch\d+\.pt$/i;
 const TREE_CACHE_TTL = 300;
+const TREE_PAGE_LIMIT = 1000;
+const TREE_MAX_PAGES = 20;
 const startedAt = performance.now();
 
 /**
@@ -260,7 +262,51 @@ function subsetsTokenOf(env) {
   return env.HF_SUBSETS_TOKEN || env.HF_TOKEN;
 }
 
+/**
+ * Descarga todas las páginas de un endpoint `tree` de Hugging Face.
+ * Sigue el enlace `rel=next`, comprueba que permanezca en el mismo host y ruta,
+ * y limita el número de páginas para evitar bucles o catálogos sin límite.
+ */
+export function nextTreePageUrl(linkHeader, currentUrl, baseUrl = currentUrl) {
+  const match = /<([^>]+)>\s*;\s*rel="?next"?/i.exec(linkHeader || "");
+  if (!match) return null;
+  const current = new URL(currentUrl);
+  const base = new URL(baseUrl);
+  const next = new URL(match[1], current);
+  if (next.origin !== base.origin || next.pathname !== base.pathname) {
+    throw new Error("Invalid Hugging Face tree pagination target");
+  }
+  return next.href;
+}
+
+export async function fetchTreePages(url, headers, label, fetchImpl = fetch) {
+  const base = new URL(url);
+  let next = base.href;
+  const seen = new Set();
+  const items = [];
+  for (let page = 0; next && page < TREE_MAX_PAGES; page++) {
+    const current = new URL(next);
+    if (current.origin !== base.origin || current.pathname !== base.pathname || seen.has(current.href)) {
+      throw new Error(`Invalid ${label} tree pagination link`);
+    }
+    seen.add(current.href);
+    const response = await fetchImpl(current.href, { headers });
+    if (!response.ok) throw new Error(`HF ${label} tree ${response.status}`);
+    const entries = await response.json();
+    if (!Array.isArray(entries)) throw new Error(`Invalid HF ${label} tree response`);
+    items.push(...entries);
+    const candidate = nextTreePageUrl(response.headers.get("Link"), current.href, base.href);
+    if (candidate && seen.has(candidate)) throw new Error(`HF ${label} tree pagination loop`);
+    next = candidate;
+  }
+  if (next) throw new Error(`HF ${label} tree exceeded ${TREE_MAX_PAGES} pages`);
+  return items;
+}
+
 const SUBSET_GROUPS = ["EXPERIMENTAL", "CONTROL"];
+const SQL_SUBSET_ROW = "SELECT group_name, subset_id, tp, tn, fp, fn, ta, nfs, peo, validated_at FROM subset_validations WHERE subset_id = ? AND group_name IN (?, 'LEGACY') ORDER BY CASE WHEN group_name = ? THEN 0 ELSE 1 END LIMIT 1";
+const SQL_SUBSET_ROWS = "SELECT group_name, subset_id, tp, tn, fp, fn, ta, nfs, peo, validated_at FROM subset_validations";
+const SQL_SUBSET_INSERT = "INSERT INTO subset_validations (group_name,subset_id,tp,tn,fp,fn,ta,nfs,peo,validated_at,app_version,consent_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)";
 
 /**
  * Normaliza un grupo de subconjuntos a mayúsculas y lo valida contra los dos
@@ -297,10 +343,8 @@ async function subsetTree(env, group, ctx) {
   if (files === null) {
     const headers = {};
     if (subsetsTokenOf(env)) headers.Authorization = `Bearer ${subsetsTokenOf(env)}`;
-    const url = `https://huggingface.co/api/datasets/${encodePath(subsetsRepoOf(env))}/tree/${encodeURIComponent(env.HF_SUBSETS_BRANCH || "main")}/subsets?recursive=true`;
-    const res = await fetch(url, { headers });
-    if (!res.ok) throw new Error(`HF subsets tree ${res.status}`);
-    files = (await res.json()).filter((x) => x.type === "file" &&
+    const url = `https://huggingface.co/api/datasets/${encodePath(subsetsRepoOf(env))}/tree/${encodeURIComponent(env.HF_SUBSETS_BRANCH || "main")}/subsets?recursive=true&limit=${TREE_PAGE_LIMIT}`;
+    files = (await fetchTreePages(url, headers, "subsets")).filter((x) => x.type === "file" &&
       /^subsets\/(EXPERIMENTAL|CONTROL)\/subset_\d{3}\/(?:[^/]+\.jpg|validacion\.json)$/i.test(x.path));
     if (cache) {
       const stored = new Response(JSON.stringify(files), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=60" } });
@@ -331,7 +375,7 @@ async function subsetCatalog(env, group, ctx) {
     const [groupName, id] = key.split("/");
     const images = items.filter((x) => x.path.endsWith(".jpg"));
     if (!images.length) continue;
-    let row = rows.get(id) || null;
+    let row = rows.get(`${groupName}/${id}`) || rows.get(`LEGACY/${id}`) || null;
     if (!row) {
       const marker = items.find((x) => x.path.endsWith("validacion.json"));
       if (marker) {
@@ -348,23 +392,23 @@ async function subsetCatalog(env, group, ctx) {
 }
 
 /**
- * Lee de D1 la única fila de validación correspondiente a un identificador.
- * La consulta parametrizada evita interpolar `id` como SQL y devuelve null si
- * no hay registro.
+ * Lee de D1 la única fila de validación correspondiente a brazo e identificador.
+ * La consulta parametrizada evita interpolar valores como SQL y devuelve null
+ * si no hay registro.
  */
-function subsetRow(db, id) {
-  return db.prepare("SELECT subset_id, tp, tn, fp, fn, ta, nfs, peo, validated_at FROM subset_validations WHERE subset_id = ?").bind(id).first();
+function subsetRow(db, group, id) {
+  return db.prepare(SQL_SUBSET_ROW).bind(id, group, group).first();
 }
 
 /**
  * Carga en una sola consulta todas las validaciones registradas y las indexa
- * por identificador. Evita una consulta a D1 por cada subconjunto al construir
- * el catálogo (30 por grupo, 60 para el catálogo combinado) manteniendo el
+ * por clave compuesta de grupo e identificador. Evita una consulta a D1 por
+ * cada subconjunto al construir el catálogo (30 por grupo, 60 en total), manteniendo el
  * mismo formato de fila que `subsetRow`.
  */
 async function subsetRows(db) {
-  const result = await db.prepare("SELECT subset_id, tp, tn, fp, fn, ta, nfs, peo, validated_at FROM subset_validations").all();
-  return new Map((result?.results || []).map((row) => [row.subset_id, row]));
+  const result = await db.prepare(SQL_SUBSET_ROWS).all();
+  return new Map((result?.results || []).map((row) => [`${row.group_name}/${row.subset_id}`, row]));
 }
 
 /**
@@ -484,7 +528,7 @@ async function handleSubsets(request, env, ctx, pathname) {
   const prefix = `subsets/${group}/${id}/`;
   if (request.method === "POST" && validation) {
     if (!env.SURVEY_DB) return jsonResponse({ detail: "subset storage not configured" }, 503);
-    const prior = await subsetRow(env.SURVEY_DB, id);
+    const prior = await subsetRow(env.SURVEY_DB, group, id);
     if (prior) return jsonResponse({ detail: "already_validated", metrics: subsetMetrics(prior) }, 409);
     let body;
     try { body = await request.json(); } catch { return jsonResponse({ detail: "invalid json" }, 400); }
@@ -520,10 +564,10 @@ async function handleSubsets(request, env, ctx, pathname) {
     const metrics = { tp, tn, fp, fn, ta: 100 * (tp + tn) / total, nfs: fp, peo: tp + fn ? 100 * fn / (tp + fn) : 0 };
     const validatedAt = new Date().toISOString();
     try {
-      await env.SURVEY_DB.prepare("INSERT INTO subset_validations (subset_id,tp,tn,fp,fn,ta,nfs,peo,validated_at,app_version,consent_version) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
-        .bind(id, tp, tn, fp, fn, metrics.ta, metrics.nfs, metrics.peo, validatedAt, body.appVersion ?? null, body.consentVersion ?? null).run();
+      await env.SURVEY_DB.prepare(SQL_SUBSET_INSERT)
+        .bind(group, id, tp, tn, fp, fn, metrics.ta, metrics.nfs, metrics.peo, validatedAt, body.appVersion ?? null, body.consentVersion ?? null).run();
     } catch {
-      const winner = await subsetRow(env.SURVEY_DB, id);
+      const winner = await subsetRow(env.SURVEY_DB, group, id);
       if (winner) return jsonResponse({ detail: "already_validated", metrics: subsetMetrics(winner) }, 409);
       throw new Error("subset validation insert failed");
     }
@@ -611,10 +655,8 @@ async function getTreeFiles(env, ctx) {
 
   const url =
     `https://huggingface.co/api/models/${encodePath(repoOf(env))}` +
-    `/tree/${encodeURIComponent(branchOf(env))}/${encodePath(prefix)}?recursive=true`;
-  const res = await fetch(url, { headers });
-  if (!res.ok) throw new Error(`HF tree ${res.status}`);
-  const items = await res.json();
+    `/tree/${encodeURIComponent(branchOf(env))}/${encodePath(prefix)}?recursive=true&limit=${TREE_PAGE_LIMIT}`;
+  const items = await fetchTreePages(url, headers, "models");
 
   const files = items
     .filter(
