@@ -24,8 +24,9 @@ Uso:
 
 Tras cada fase se reaplican los ajustes con `datasets metadata --update`
 (licencia en nombre visible, portada, fuentes declaradas, frecuencia
-esperada `never`). El dataset queda público (Kaggle no permite volverlo
-privado); el notebook enlazado se publica al final de las fases.
+esperada `never`). El dataset permanece privado durante las fases 1–3 y la
+fase 4 lo publica. El notebook EDA se publica por separado; este script no
+lo sube ni modifica.
 
 Fuente de verdad local: ~/dermica-dataset-local (copia completa guardada).
 Las carpetas de fase se construyen con hardlinks en
@@ -145,6 +146,7 @@ def base_metadata(owner):
     """Construye metadatos Kaggle con licencia, palabras clave y recursos declarados."""
     meta = json.loads((LOCAL / "dataset-metadata.json").read_text())
     meta["id"] = f"{owner}/{SLUG}"
+    meta["isPrivate"] = True
     meta["licenses"] = [{"name": "CC-BY-NC-4.0"}]
     meta["keywords"] = ["classification", "healthcare", "computer vision"]
     meta["resources"] = [
@@ -217,8 +219,8 @@ def build_phase_dir(number, owner):
     return phase_dir
 
 
-def apply_settings(ref, phase_dir):
-    """Actualiza metadatos públicos y declarativos del dataset mediante Kaggle CLI."""
+def apply_settings(ref, phase_dir, phase):
+    """Aplica metadatos y mantiene privacidad hasta que la fase 4 publique el dataset."""
     tmp = Path(tempfile.mkdtemp(prefix="kaggle_settings_fase_"))
     if tmp.exists():
         shutil.rmtree(tmp)
@@ -226,7 +228,7 @@ def apply_settings(ref, phase_dir):
     meta = json.loads((phase_dir / "dataset-metadata.json").read_text())
     meta["licenses"] = [{"name": "CC BY-NC 4.0"}]
     
-    meta["isPrivate"] = False
+    meta["isPrivate"] = phase < 4
     meta["expectedUpdateFrequency"] = "never"
     meta["userSpecifiedSources"] = SOURCES
     (tmp / "dataset-metadata.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False))
@@ -275,7 +277,7 @@ def upload_phase(number, owner=None):
         notes = {2: "v2: Add train split", 3: "v3: Add val split and SHA256SUMS.txt", 4: "v4: Final metadata polish"}
         run([kaggle_bin(), "datasets", "version", "-p", str(phase_dir), "-r", "zip", "-m", notes[number]])
         version = wait_ready(ref, expected + 1)
-    apply_settings(ref, phase_dir)
+    apply_settings(ref, phase_dir, number)
     print(f"FASE {number} APLICADA -> versión {version} de {ref}. "
           "Espera la confirmación del usuario para continuar.")
 
@@ -292,13 +294,13 @@ def main():
     if not (args.phase or args.all or args.dry_run):
         parser.error("indica --phase N, --all o --dry-run")
     if args.dry_run:
-        print("PLAN DESDE CERO (cuenta nueva, dataset privado):")
+        print("PLAN DESDE CERO (cuenta nueva; privado en fases 1–3, público en fase 4):")
         print("  Fase 1 -> v1: crea el dataset con metadata.csv limpio (9 columnas) + README + LICENSE; ajustes aplicados.")
         print("  Fase 2 -> v2: añade train/.")
         print("  Fase 3 -> v3: añade val/ + SHA256SUMS.txt.")
         print("  Fase 4 -> v4: pulido final de metadatos.")
         print("  Entre fases: el usuario añade a mano las descripciones de columna (pestaña Data).")
-        print("  Al final: el usuario hace público el dataset y se publica el notebook enlazado.")
+        print("  Fase 4: se publica el dataset; el notebook de EDA se gestiona por separado.")
         return 0
     if args.phase:
         upload_phase(args.phase, owner=args.owner)

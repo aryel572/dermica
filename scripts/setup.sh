@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Este asistente instala dependencias de las zonas seleccionadas y muestra las
-# acciones potencialmente ejecutadas. Las opciones controlan ML, Android,
-# Android, Worker y API espejo; sin selección explícita se eligen todas. El modo
+# acciones potencialmente ejecutadas. Las opciones controlan ML, Android y
+# Worker; sin selección explícita se eligen todas. El modo
 # de simulación evita ejecutar comandos de instalación, pero el bloque final
 # de credenciales conserva instrucciones y detección de archivo existente.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DRY_RUN=0
-DO_ML=0; DO_ANDROID=0; DO_WORKER=0; DO_ESPEJO=0; ML_LOCAL=0
+DO_ML=0; DO_ANDROID=0; DO_WORKER=0; ML_LOCAL=0
 
 for arg in "$@"; do
   case "$arg" in
@@ -16,15 +16,14 @@ for arg in "$@"; do
     --ml-local) DO_ML=1; ML_LOCAL=1 ;;
     --android) DO_ANDROID=1 ;;
     --worker) DO_WORKER=1 ;;
-    --espejo) DO_ESPEJO=1 ;;
-    --all) DO_ML=1; DO_ANDROID=1; DO_WORKER=1; DO_ESPEJO=1 ;;
+    --all) DO_ML=1; DO_ANDROID=1; DO_WORKER=1 ;;
     --dry-run) DRY_RUN=1 ;;
     -h|--help) sed -n '1,20p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
-if [ "$DO_ML$DO_ANDROID$DO_WORKER$DO_ESPEJO" = "0000" ]; then
-  DO_ML=1; DO_ANDROID=1; DO_WORKER=1; DO_ESPEJO=1
+if [ "$DO_ML$DO_ANDROID$DO_WORKER" = "000" ]; then
+  DO_ML=1; DO_ANDROID=1; DO_WORKER=1
 fi
 
 run() {
@@ -86,11 +85,6 @@ fi
 if [ "$DO_WORKER" = "1" ]; then
   section "Worker (services/worker)"
   run bash -c "cd '$ROOT/services/worker' && npm install --no-audit --no-fund"
-fi
-
-if [ "$DO_ESPEJO" = "1" ]; then
-  section "FastAPI mirror (services/api-espejo)"
-  run bash -c "cd '$ROOT/services/api-espejo' && python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt"
 fi
 
 section "Credentials checklist (manual, never commit secrets)"
