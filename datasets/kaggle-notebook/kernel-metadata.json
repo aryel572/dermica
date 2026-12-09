@@ -1,0 +1,12 @@
+{
+  "id": "aryel572/bcc-dermoscopy-dataset-eda",
+  "title": "BCC Dermoscopy Dataset - EDA",
+  "is_private": false,
+  "enable_gpu": false,
+  "language": "python",
+  "kernel_type": "notebook",
+  "dataset_sources": [
+    "aryel572/basal-cell-carcinoma-dermoscopy-dataset"
+  ],
+  "code_file": "notebook.ipynb"
+}
