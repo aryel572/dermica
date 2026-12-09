@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "data"
 EXPECTED = {("train", "BCC"): 4823, ("train", "No_BCC"): 21152,
             ("val", "BCC"): 1186, ("val", "No_BCC"): 5415}
+DATASET_VERSION = 4
+EXPECTED_METADATA_SHA256 = "3b2170e05f73f9fb0ecc1d2dd403bb37ad1de4a09f7b172c8eb2a7ecd0ab145c"
 FIELDS = {"file_name", "split", "label", "source", "image_id",
           "lesion_key", "file_sha256", "diagnosis_ref", "confirm_type"}
 
@@ -38,13 +40,12 @@ def validate_dataset(root, expected=None):
     ``root`` es la carpeta que contiene ``metadata.csv`` y las imágenes;
     ``expected`` permite sustituir los recuentos fijos de entrenamiento y
     validación. Devuelve las filas parseadas y un contador por partición/clase.
-    Comprueba columnas requeridas, nombres únicos, valores permitidos, rutas
-    confinadas a la raíz, existencia y SHA-256, consistencia de ``subset_id``,
-    separación por archivo y lesión y, cuando hay filas de subset, exactamente
-    60 grupos de 15 imágenes. Los errores se expresan como ``ValueError`` con
-    contexto. Un CSV sin filas de subset sigue siendo válido si satisface el
-    resto de invariantes; la lista de campos requeridos no exige la columna
-    ``subset_id``, aunque las filas subset sí la necesitan.
+    Comprueba columnas requeridas, nombres e identificadores únicos, valores
+    permitidos, rutas confinadas a la raíz, existencia y SHA-256, las cantidades
+    oficiales y el aislamiento de lesiones entre train y val. Solo acepta esas
+    dos particiones; los subconjuntos de estudio se mantienen en Hugging Face y
+    no entran en el pipeline de entrenamiento. Los errores se expresan como
+    ``ValueError`` con contexto.
     """
     root = Path(root).resolve()
     with (root / "metadata.csv").open(newline="", encoding="utf-8-sig") as stream:
@@ -52,36 +53,29 @@ def validate_dataset(root, expected=None):
         if not FIELDS.issubset(reader.fieldnames or []):
             raise ValueError("metadata.csv header inválido")
         rows = list(reader)
-    counts, seen, regular, subsets, lesions, subset_lesions = Counter(), set(), set(), set(), set(), set()
+    counts, seen, seen_image_ids = Counter(), set(), set()
+    lesions_by_split = {"train": set(), "val": set()}
     for row in rows:
         name, split, label = row["file_name"], row["split"], row["label"]
-        if name in seen or split not in ("train", "val", "subset") or label not in ("BCC", "No_BCC"):
+        image_id = row["image_id"]
+        if (not name or name in seen or not image_id or image_id in seen_image_ids or
+                split not in ("train", "val") or label not in ("BCC", "No_BCC")):
             raise ValueError(f"fila inválida: {name}")
         seen.add(name)
-        if split == "subset" and not (row.get("subset_id") or ""):
-            raise ValueError(f"subset_id inconsistente: {name}")
-        if split != "subset" and (row.get("subset_id") or ""):
-            raise ValueError(f"subset_id inconsistente: {name}")
+        seen_image_ids.add(image_id)
         path = (root / name).resolve()
         if root not in path.parents or not path.is_file():
             raise ValueError(f"archivo inexistente o ruta inválida: {name}")
         if sha256_file(path) != row["file_sha256"]:
             raise ValueError(f"hash inválido: {name}")
         counts[split, label] += 1
-        (subsets if split == "subset" else regular).add(name)
         key = row["lesion_key"]
-        (subset_lesions if split == "subset" else lesions).add(key) if key else None
-    if regular & subsets or lesions & subset_lesions:
-        raise ValueError("solapamiento entre subconjuntos y train/val")
+        if key:
+            lesions_by_split[split].add(key)
+    if lesions_by_split["train"] & lesions_by_split["val"]:
+        raise ValueError("solapamiento de lesiones entre train y val")
     if any(counts[key] != value for key, value in (expected or EXPECTED).items()):
         raise ValueError(f"conteos inesperados: {dict(counts)}")
-    subset_rows = [r for r in rows if r["split"] == "subset"]
-    if subset_rows:
-        if len(subset_rows) != 60 * 15:
-            raise ValueError("se requieren 60 subconjuntos de 15 imágenes")
-        by_subset = Counter(r.get("subset_id") for r in subset_rows)
-        if len(by_subset) != 60 or any(n != 15 for n in by_subset.values()):
-            raise ValueError("cada uno de los 60 subconjuntos debe tener 15 imágenes")
     return rows, counts
 
 
@@ -113,17 +107,18 @@ def prepare():
         metadata = next(iter(sorted(raw.rglob("metadata.csv"))), None)
     if metadata is None:
         raise FileNotFoundError("metadata.csv no encontrada en ml/data/raw/kaggle")
+    if sha256_file(metadata) != EXPECTED_METADATA_SHA256:
+        raise ValueError(f"metadata.csv no corresponde a Kaggle v{DATASET_VERSION} auditado; actualiza explícitamente la versión y sus invariantes")
     source_root = metadata.parent
     rows, counts = validate_dataset(source_root)
     target = DATA / "prepared" / "data"
     if target.exists():
         shutil.rmtree(target)
     for row in rows:
-        if row["split"] != "subset":
-            src = source_root / row["file_name"]
-            dest = target / row["split"] / row["label"] / src.name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.symlink_to(src.resolve())
+        src = source_root / row["file_name"]
+        dest = target / row["split"] / row["label"] / src.name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.symlink_to(src.resolve())
     output = ROOT / "outputs"
     output.mkdir(exist_ok=True)
     summary = {"counts": {f"{s}:{l}": n for (s, l), n in sorted(counts.items())},

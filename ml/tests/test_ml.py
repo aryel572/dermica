@@ -1,5 +1,6 @@
 import csv
 import hashlib
+import json
 import sys
 import tempfile
 import unittest
@@ -7,9 +8,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from dermica_ml.datos import validate_dataset
-from dermica_ml.entrenar import choose_threshold, sync_checkpoint_to_bucket
-from dermica_ml.exportar_fp16 import acceptable
+from dermica_ml.datos import EXPECTED, validate_dataset
+from dermica_ml.entrenar import diagnostic_thresholds, sync_checkpoint_to_bucket, with_diagnostic_threshold
+from dermica_ml.exportar_fp16 import acceptable, with_export_metadata
+from dermica_ml.publicar_mobile import validate_mobile_artifacts
 
 
 class PureFunctionTests(unittest.TestCase):
@@ -19,27 +21,61 @@ class PureFunctionTests(unittest.TestCase):
     checkpoints sin invocar Kaggle, Hugging Face ni aceleradores.
     """
 
-    def test_threshold_and_export_gate(self):
-        """Verifica selección de umbral y puerta de aceptación de exportación.
-
-        El primer caso separa perfectamente dos clases y el segundo contrasta
-        una exportación dentro/fuera del máximo descenso permitido.
-        """
-        self.assertEqual(choose_threshold([[.9, .1], [.1, .9]], [0, 1])["f1_macro_thr"], 1)
+    def test_export_gate(self):
+        """Verifica el límite de regresión permitido para la exportación FP16."""
         metrics = {"f1_macro": .9, "sensitivity_bcc": .8, "auc_pr": .9}
         self.assertTrue(acceptable(metrics, {"f1_macro": .89, "sensitivity_bcc": .79, "auc_pr": .88}))
         self.assertFalse(acceptable(metrics, {"f1_macro": .8, "sensitivity_bcc": .9, "auc_pr": .9}))
 
-    def test_expected_counts_include_all_splits(self):
-        """Documenta el esquema de recuentos que incluye partición subset.
+    def test_training_manifest_keeps_threshold_as_diagnostic_only(self):
+        """Confirma ambos resúmenes de umbral sin cambiar el clasificador argmax."""
+        result = diagnostic_thresholds([[.9, .1], [.8, .2], [.1, .9], [.2, .8]], [0, 0, 1, 1])
+        self.assertEqual(result["purpose"], "diagnostic_only")
+        self.assertEqual(result["argmax_0_5"]["threshold"], .5)
+        self.assertEqual(result["argmax_0_5"]["f1_macro"], 1.0)
+        self.assertIn("sensitivity_bcc", result["best_f1_macro"])
+        self.assertIn("specificity_no_bcc", result["best_f1_macro"])
 
-        Este caso comprueba la forma del fixture local; no invoca la validación
-        completa porque esa rutina exige cantidades de dataset configuradas.
-        """
-        expected = {("train", "BCC"): 1, ("train", "No_BCC"): 0,
-                    ("val", "BCC"): 0, ("val", "No_BCC"): 0,
-                    ("subset", "BCC"): 0, ("subset", "No_BCC"): 0}
-        self.assertEqual(expected[("train", "BCC")], 1)
+    def test_exported_manifest_keeps_diagnostics_outside_classification_contract(self):
+        """Entrenamiento/export conservan el bloque informativo en JSON."""
+        probs = [[.9, .1], [.8, .2], [.1, .9], [.2, .8]]
+        labels = [0, 0, 1, 1]
+        manifest = with_diagnostic_threshold({"metrics": {"f1_macro": 1.0}}, probs, labels)
+        manifest = with_export_metadata(manifest, {"f1_macro": 1.0}, True, "a" * 64, 1234)
+        encoded = json.dumps(manifest)
+        self.assertIn('"purpose": "diagnostic_only"', encoded)
+        self.assertEqual(manifest["diagnostic_threshold"]["argmax_0_5"]["threshold"], .5)
+        self.assertEqual(manifest["float16_sha256"], "a" * 64)
+
+    def test_mobile_publisher_validates_name_size_hash_and_fp16_gate(self):
+        """La pareja de archivos se acepta solo si manifiesto y ONNX coinciden."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "model.onnx"
+            model.write_bytes(b"onnx test bytes")
+            digest = hashlib.sha256(model.read_bytes()).hexdigest()
+            manifest = root / "model_manifest.json"
+            metadata = {"fp16_accepted": True, "float16_size_bytes": model.stat().st_size,
+                        "float16_sha256": digest,
+                        "diagnostic_threshold": {"purpose": "diagnostic_only"}}
+            manifest.write_text(json.dumps(metadata))
+            _, actual_hash, actual_size = validate_mobile_artifacts(model, manifest)
+            self.assertEqual((actual_hash, actual_size), (digest, model.stat().st_size))
+            manifest.write_text(json.dumps({**metadata, "float16_sha256": "0" * 64}))
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                validate_mobile_artifacts(model, manifest)
+            manifest.write_text(json.dumps({**metadata, "fp16_accepted": False}))
+            with self.assertRaisesRegex(ValueError, "accepted"):
+                validate_mobile_artifacts(model, manifest)
+
+    def test_expected_counts_pin_kaggle_v4_train_and_val(self):
+        """Fija los recuentos oficiales y excluye subconjuntos del pipeline ML."""
+        self.assertEqual(set(split for split, _ in EXPECTED), {"train", "val"})
+        self.assertEqual(sum(EXPECTED.values()), 32576)
+        self.assertEqual(EXPECTED[("train", "BCC")], 4823)
+        self.assertEqual(EXPECTED[("train", "No_BCC")], 21152)
+        self.assertEqual(EXPECTED[("val", "BCC")], 1186)
+        self.assertEqual(EXPECTED[("val", "No_BCC")], 5415)
 
     def test_validate_without_subset_id_column(self):
         """Comprueba que el CSV principal puede omitir subset_id cuando no contiene subsets.

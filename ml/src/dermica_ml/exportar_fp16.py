@@ -1,9 +1,10 @@
 """Export ONNX FP16 and gate the artifact against validation-metric regressions."""
+import hashlib
 import json
 from pathlib import Path
 
 from .datos import ROOT
-from .entrenar import SIZE
+from .entrenar import SIZE, with_diagnostic_threshold
 from .evaluar import compute_metrics
 
 MAX_F1_DROP = 0.02
@@ -21,6 +22,18 @@ def acceptable(source, exported, max_f1_drop=MAX_F1_DROP):
     return (exported["f1_macro"] >= source["f1_macro"] - max_f1_drop
             and exported["sensitivity_bcc"] >= source["sensitivity_bcc"] - max_f1_drop
             and exported["auc_pr"] >= source["auc_pr"] - max_f1_drop)
+
+
+def with_export_metadata(manifest, metrics, accepted, sha256, size_bytes):
+    """Añade resultados FP16 conservando diagnóstico y metadatos de entrenamiento."""
+    result = dict(manifest)
+    result.update({
+        "fp16_metrics": metrics,
+        "fp16_accepted": bool(accepted),
+        "float16_sha256": sha256,
+        "float16_size_bytes": int(size_bytes),
+    })
+    return result
 
 
 def main():
@@ -71,8 +84,14 @@ def main():
         probs.append(torch.softmax(logits, 1).numpy()[0])
         labels.append(label)
     metrics = compute_metrics(probs, labels)
-    manifest["fp16_metrics"] = metrics
-    manifest["fp16_accepted"] = acceptable(manifest["metrics"], metrics)
+    digest = hashlib.sha256()
+    with out.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    manifest = with_diagnostic_threshold(manifest, probs, labels)
+    manifest = with_export_metadata(
+        manifest, metrics, acceptable(manifest["metrics"], metrics), digest.hexdigest(), out.stat().st_size,
+    )
     (ROOT / "outputs/model_manifest.json").write_text(json.dumps(manifest, indent=2))
     if not manifest["fp16_accepted"]:
         raise RuntimeError(f"métricas exportadas no alcanzan umbral: {metrics}")

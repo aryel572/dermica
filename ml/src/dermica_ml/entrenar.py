@@ -16,32 +16,43 @@ SEED, EPOCHS, PATIENCE, BATCH, SIZE = 42, 20, 6, 32, 224
 LABELS = ["BCC", "No_BCC"]
 
 
-def choose_threshold(probs, labels):
-    """Elige por validación el umbral BCC con mayor F1 macro.
+def diagnostic_thresholds(probs, labels):
+    """Resume métricas BCC para argmax 0.5 y el mejor F1 macro observado.
 
-    ``probs`` contiene probabilidades ordenadas como BCC/No-BCC y ``labels``
-    índices con BCC igual a cero. Se prueban umbrales desde 0,05 hasta 0,95,
-    inclusive; los empates conservan el primer umbral porque la sustitución
-    ocurre solo ante una mejora estricta. Devuelve el umbral y el F1 macro,
-    sensibilidad BCC y especificidad No-BCC del punto elegido. Las clases sin
-    denominador aportan cero a su métrica. La función no modifica sus entradas.
+    El umbral se guarda solo como diagnóstico de entrenamiento; no cambia la
+    evaluación, la exportación ni la clasificación de Android.
     """
-    best = (-1.0, 0.5, 0.0, 0.0)
-    for step in range(5, 96):
-        threshold = step / 100
-        pred = [0 if float(p[0]) >= threshold else 1 for p in probs]
-        scores, recalls = [], []
-        for cls in (0, 1):
-            tp = sum(y == cls and p == cls for y, p in zip(labels, pred))
-            fp = sum(y != cls and p == cls for y, p in zip(labels, pred))
-            fn = sum(y == cls and p != cls for y, p in zip(labels, pred))
-            scores.append(2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else 0.0)
-            recalls.append(tp / (tp + fn) if tp + fn else 0.0)
-        score = sum(scores) / 2
-        if score > best[0]:
-            best = score, threshold, recalls[0], recalls[1]
-    return {"threshold_chosen": best[1], "f1_macro_thr": best[0],
-            "sensitivity_bcc_thr": best[2], "specificity_no_bcc_thr": best[3]}
+    if len(probs) == 0 or len(probs) != len(labels):
+        raise ValueError("probabilities and labels must be non-empty and aligned")
+    p_bcc = [float(row[0]) for row in probs]
+    y = [int(label) for label in labels]
+
+    def summarize(threshold):
+        pred = [0 if probability >= threshold else 1 for probability in p_bcc]
+        tp = sum(actual == 0 and guess == 0 for actual, guess in zip(y, pred))
+        fn = sum(actual == 0 and guess == 1 for actual, guess in zip(y, pred))
+        fp = sum(actual == 1 and guess == 0 for actual, guess in zip(y, pred))
+        tn = sum(actual == 1 and guess == 1 for actual, guess in zip(y, pred))
+        f1_bcc = 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else 0.0
+        f1_no_bcc = 2 * tn / (2 * tn + fn + fp) if 2 * tn + fn + fp else 0.0
+        return {
+            "threshold": float(threshold),
+            "f1_macro": (f1_bcc + f1_no_bcc) / 2,
+            "sensitivity_bcc": tp / (tp + fn) if tp + fn else 0.0,
+            "specificity_no_bcc": tn / (tn + fp) if tn + fp else 0.0,
+        }
+
+    argmax = summarize(0.5)
+    candidates = [summarize(step / 100) for step in range(5, 96)]
+    best = max(candidates, key=lambda result: (result["f1_macro"], -abs(result["threshold"] - 0.5)))
+    return {"purpose": "diagnostic_only", "argmax_0_5": argmax, "best_f1_macro": best}
+
+
+def with_diagnostic_threshold(manifest, probs, labels):
+    """Devuelve el manifiesto con métricas informativas, sin alterar predicciones."""
+    result = dict(manifest)
+    result["diagnostic_threshold"] = diagnostic_thresholds(probs, labels)
+    return result
 
 
 def sync_checkpoint_to_bucket(path, epoch, bucket=None):
@@ -191,17 +202,17 @@ def main():
     model.load_state_dict(best_state)
     probs, labels = evaluate(model)
     metrics = compute_metrics(probs, labels)
-    threshold = choose_threshold(probs, labels)
     model_dir = outputs / "models"
     model_dir.mkdir(parents=True, exist_ok=True)
     artifact = model_dir / "model.pt"
     torch.save({"state_dict": model.state_dict(), "arch": "convnext_tiny",
                 "num_classes": 2, "class_names": LABELS}, artifact)
     manifest = {"arch": "convnext_tiny", "image_size": SIZE, "mean": mean, "std": std,
-                "class_names": LABELS, "threshold_chosen": threshold["threshold_chosen"],
-                "metrics": metrics, "best_epoch": best_epoch,
+                "class_names": LABELS, "metrics": metrics,
+                "best_epoch": best_epoch,
                 "train_images": len(train_ds), "val_images": len(val_ds),
                 "train_seconds": round(time.time() - started, 1)}
+    manifest = with_diagnostic_threshold(manifest, probs, labels)
     (model_dir / "model_manifest.json").write_text(json.dumps(manifest, indent=2))
     print(json.dumps(manifest, indent=2))
 
