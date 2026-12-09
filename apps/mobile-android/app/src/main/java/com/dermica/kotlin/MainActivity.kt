@@ -135,12 +135,12 @@ class MainActivity : ComponentActivity() {
      * Una excepción deja el catálogo previo intacto y registra mensaje para mostrar;
      * finally desactiva siempre el indicador de carga.
      */
-    fun refreshCatalogs() {
+    fun refreshCatalogs(force: Boolean = false) {
         scope.launch {
             catalogLoading = true; catalogError = ""
             try {
                 val (experimental, control) = withContext(Dispatchers.IO) {
-                    runCatching { NativeEngine.subsets("EXPERIMENTAL") } to runCatching { NativeEngine.subsets("CONTROL") }
+                    runCatching { NativeEngine.subsets(activity, "EXPERIMENTAL", force) } to runCatching { NativeEngine.subsets(activity, "CONTROL", force) }
                 }
                 experimentalCatalog = experimental.getOrDefault(emptyList())
                 controlCatalog = control.getOrDefault(emptyList())
@@ -256,14 +256,19 @@ class MainActivity : ComponentActivity() {
                         onHome = { navigate("Home") })
                     "Result" -> ResultPage(c, resultName, resultUri, resultPrediction) { navigate(it) }
                     "Subset" -> SubsetPage(c, modelStatus, experimentalCatalog, controlCatalog, catalogLoading, catalogError, openingSubset, history,
-                        onRefresh = { refreshCatalogs() },
+                        onRefresh = { refreshCatalogs(force = true) },
                         onDownload = { downloadModel() },
                         onOpen = { subset ->
                             if (subset.status == "AVAILABLE" && openingSubset == null) scope.launch {
                                 openingSubset = subset.id; catalogError = ""
                                  try {
+                                     val pending = (0 until history.length()).map { history.getJSONObject(it) }.firstOrNull {
+                                         it.optString("kind") == "subset" && it.optString("status") == "PENDING" &&
+                                             it.optString("subsetId") == subset.id && it.optString("group") == subset.group
+                                     }
+                                     if (pending != null) { validationId = pending.optLong("id"); navigate("Validation"); return@launch }
                                      val group = subset.group
-                                     val manifest = withContext(Dispatchers.IO) { NativeEngine.subset(group, subset.id) }
+                                      val manifest = withContext(Dispatchers.IO) { NativeEngine.subset(activity, group, subset.id) }
                                      if (group == "EXPERIMENTAL" && modelStatus != "READY") error("Descarga la IA antes de iniciar la validación.")
                                     val images = mutableListOf<SubsetImage>()
                                     manifest.images.forEachIndexed { index, image ->
@@ -279,7 +284,9 @@ class MainActivity : ComponentActivity() {
                                              if (group == "CONTROL") {
                                                  images += SubsetImage("${subset.id}:$index:${image.name}", image.name, imageUri, null, null)
                                              } else {
-                                                 val prediction = withContext(Dispatchers.IO) { NativeEngine.predict(activity, Uri.fromFile(downloaded)) }
+                                                  val prediction = withContext(Dispatchers.IO) {
+                                                      NativeEngine.cachedPrediction(downloaded) ?: NativeEngine.predict(activity, Uri.fromFile(downloaded)).also { NativeEngine.savePrediction(downloaded, it) }
+                                                  }
                                                  images += SubsetImage("${subset.id}:$index:${image.name}", image.name, imageUri,
                                                      prediction.verdict, null, rawProbability = prediction.bcc, noBccProbability = prediction.noBcc)
                                              }

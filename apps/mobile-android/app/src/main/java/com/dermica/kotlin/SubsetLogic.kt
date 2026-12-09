@@ -44,11 +44,10 @@ object SubsetLogic {
         if ((diagnosis != "BCC" && diagnosis != "NO_BCC") || rawProbability == null ||
             !rawProbability.isFinite() || rawProbability !in 0.0..1.0) return "Sin salida de la IA"
         val noBcc = noBccProbability ?: (1.0 - rawProbability)
-        return if (rawProbability >= noBcc) {
-            "Es probable que sí se trate de carcinoma basocelular (${String.format(java.util.Locale.ROOT, "%.1f", rawProbability * 100)} %)"
-        } else {
-            "Es probable que no se trate de carcinoma basocelular (${String.format(java.util.Locale.ROOT, "%.1f", noBcc * 100)} %)"
-        }
+        val confidence = String.format(java.util.Locale.ROOT, "%.1f", if (rawProbability >= noBcc) rawProbability * 100 else noBcc * 100)
+        val message = if (rawProbability >= noBcc) "Es probable que sí se trate de carcinoma basocelular"
+            else "Es probable que no se trate de carcinoma basocelular"
+        return "$message\nConfianza de la predicción: $confidence %"
     }
 
     /**
@@ -105,6 +104,51 @@ object SubsetLogic {
         val n = tp + tn + fp + fn
         return SubsetMetrics(tp, tn, fp, fn, if (n == 0) 0.0 else 100.0 * (tp + tn) / n, fp, if (tp + fn == 0) 0.0 else 100.0 * fn / (tp + fn))
     }
+
+    /**
+     * Entrada de caché local para catálogos y consultas al Worker: guarda el
+     * instante de la última respuesta válida, el ETag opcional recibido y el
+     * payload JSON ya descargado, de modo que la app pueda pintar datos al
+     * instante y revalidar sin volver a bajar el cuerpo cuando el servidor
+     * responde 304.
+     */
+    data class CacheEntry(val timestamp: Long, val etag: String?, val payload: String)
+
+    /**
+     * Decide si una entrada de caché sigue vigente para el TTL indicado.
+     * Rechaza entradas ausentes o con marca de tiempo futura (reloj cambiado)
+     * para no servir datos sin poder revalidarlos.
+     */
+    fun isCacheFresh(entry: CacheEntry?, now: Long, ttlMs: Long): Boolean =
+        entry != null && now >= entry.timestamp && now - entry.timestamp < ttlMs
+
+    /**
+     * Serializa una entrada de caché a JSON de una línea para DataStore.
+     * El ETag se guarda como null explícito cuando el servidor no lo envía.
+     */
+    fun cacheJson(timestamp: Long, etag: String?, payload: String): String =
+        org.json.JSONObject().put("timestamp", timestamp).put("etag", etag ?: org.json.JSONObject.NULL)
+            .put("payload", payload).toString()
+
+    /**
+     * Reconstruye una entrada de caché desde DataStore. Devuelve null si el
+     * valor está ausente o corrupto, para que el llamador consulte la red.
+     */
+    fun parseCache(raw: String?): CacheEntry? = raw?.let {
+        runCatching {
+            val json = org.json.JSONObject(it)
+            CacheEntry(json.getLong("timestamp"), json.optString("etag").takeIf { value -> value.isNotBlank() },
+                json.getString("payload"))
+        }.getOrNull()
+    }
+
+    data class InferenceCache(val size: Long, val sha256: String, val verdict: String, val bcc: Double, val noBcc: Double)
+
+    fun inferenceCacheMatches(entry: InferenceCache?, size: Long, sha256: String): Boolean =
+        entry != null && entry.size == size && entry.sha256.equals(sha256, true) &&
+            entry.verdict in setOf("BCC", "NO_BCC") && entry.bcc.isFinite() && entry.noBcc.isFinite()
+
+    fun manifestFresh(entry: CacheEntry?, now: Long, ttlMs: Long): Boolean = isCacheFresh(entry, now, ttlMs)
 
     /**
      * Calcula SUS para diez respuestas de escala 1–5 con polaridad alternada.

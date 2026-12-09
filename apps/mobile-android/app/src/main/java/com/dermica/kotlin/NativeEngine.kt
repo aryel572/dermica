@@ -41,6 +41,10 @@ private val MODEL_SIZE = stringPreferencesKey("model_size")
 private val HISTORY = stringPreferencesKey("history")
 private val SURVEY_DONE = stringPreferencesKey("survey_completed")
 private val SURVEY_PENDING = stringPreferencesKey("survey_pending")
+private fun catalogCacheKey(group: String) = stringPreferencesKey("catalog_cache_${group.lowercase()}")
+private fun manifestCacheKey(group: String, id: String) = stringPreferencesKey("manifest_cache_${group.lowercase()}_${id.replace(Regex("[^a-zA-Z0-9._-]"), "_")}")
+private const val CATALOG_TTL_MS = 5 * 60 * 1000L
+private const val MANIFEST_TTL_MS = 10 * 60 * 1000L
 
 /**
  * Describe la versión publicada del artefacto ONNX disponible para descarga.
@@ -162,20 +166,41 @@ object NativeEngine {
     }
 
     /**
-     * Lee catálogo remoto y decodifica ID, cantidad de imágenes y estado.
-     * Requiere respuesta exitosa y JSON array; entradas incompletas hacen fallar
-     * la lectura en lugar de producir elementos parcialmente válidos.
+     * Lee el catálogo remoto de un grupo con caché local de 5 minutos.
+     * Si la entrada guardada está vigente la devuelve sin red; si expiró la
+     * revalida con If-None-Match (304 renueva el TTL sin re-descargar) y
+     * `force` obliga a consultar al Worker. Requiere grupo válido, respuesta
+     * exitosa y un JSON array; las entradas incompletas hacen fallar la lectura.
      */
-    fun subsets(group: String): List<RemoteSubset> {
+    suspend fun subsets(context: Context, group: String, force: Boolean = false): List<RemoteSubset> {
         require(group == "EXPERIMENTAL" || group == "CONTROL")
-        val request = Request.Builder().url("$SERVER/subsets/$group").get().build()
-        http.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) error("Error del servidor (${response.code}).")
-            val array = org.json.JSONArray(response.body?.string() ?: error("Respuesta vacía del servidor."))
-            return (0 until array.length()).map { i ->
-                val item = array.getJSONObject(i)
-                RemoteSubset(item.getString("id"), item.optInt("imageCount"), item.getString("status"), group)
+        val key = catalogCacheKey(group)
+        val entry = SubsetLogic.parseCache(context.engineStore.data.first()[key])
+        val now = System.currentTimeMillis()
+        if (!force && SubsetLogic.isCacheFresh(entry, now, CATALOG_TTL_MS)) return parseSubsets(entry!!.payload, group)
+        val builder = Request.Builder().url("$SERVER/subsets/$group")
+        entry?.etag?.let { builder.header("If-None-Match", it) }
+        http.newCall(builder.get().build()).execute().use { response ->
+            if (response.code == 304 && entry != null) {
+                context.engineStore.edit { it[key] = SubsetLogic.cacheJson(now, entry.etag, entry.payload) }
+                return parseSubsets(entry.payload, group)
             }
+            if (!response.isSuccessful) error("Error del servidor (${response.code}).")
+            val body = response.body?.string() ?: error("Respuesta vacía del servidor.")
+            context.engineStore.edit {
+                it[key] = SubsetLogic.cacheJson(now, response.header("ETag"), body)
+                it.asMap().keys.filter { pref -> pref.name.startsWith("manifest_cache_${group.lowercase()}_") }.forEach { pref -> it.remove(pref) }
+            }
+            return parseSubsets(body, group)
+        }
+    }
+
+    /** Convierte el cuerpo JSON del catálogo en elementos tipados de un grupo. */
+    private fun parseSubsets(body: String, group: String): List<RemoteSubset> {
+        val array = org.json.JSONArray(body)
+        return (0 until array.length()).map { i ->
+            val item = array.getJSONObject(i)
+            RemoteSubset(item.getString("id"), item.optInt("imageCount"), item.getString("status"), group)
         }
     }
 
@@ -184,20 +209,61 @@ object NativeEngine {
      * Codifica el identificador en URL, exige lista de imágenes y propaga
      * errores HTTP o de estructura.
      */
-    fun subset(group: String, id: String): RemoteSubsetManifest {
+    suspend fun subset(context: Context, group: String, id: String): RemoteSubsetManifest {
         require(group == "EXPERIMENTAL" || group == "CONTROL")
+        val key = manifestCacheKey(group, id)
+        val entry = SubsetLogic.parseCache(context.engineStore.data.first()[key])
+        val now = System.currentTimeMillis()
+        if (SubsetLogic.manifestFresh(entry, now, MANIFEST_TTL_MS)) return parseManifest(id, entry!!.payload)
         val encoded = java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")
-        val request = Request.Builder().url("$SERVER/subsets/$group/$encoded").get().build()
+        val builder = Request.Builder().url("$SERVER/subsets/$group/$encoded")
+        entry?.etag?.let { builder.header("If-None-Match", it) }
+        val request = builder.get().build()
         http.newCall(request).execute().use { response ->
+            if (response.code == 304 && entry != null) {
+                context.engineStore.edit { it[key] = SubsetLogic.cacheJson(now, entry.etag, entry.payload) }
+                return parseManifest(id, entry.payload)
+            }
             if (!response.isSuccessful) error("No se pudo cargar $id (${response.code}).")
-            val json = JSONObject(response.body?.string() ?: error("Respuesta vacía del servidor."))
-            require(json.optString("id") == id) { "El manifiesto no es válido." }
-            val array = json.optJSONArray("images") ?: error("El manifiesto no es válido.")
-            return RemoteSubsetManifest(id, (0 until array.length()).map { i ->
-                val image = array.getJSONObject(i)
-                RemoteSubsetImage(image.getString("name"), image.getString("downloadUrl"))
-            })
+            val body = response.body?.string() ?: error("Respuesta vacía del servidor.")
+            val manifest = parseManifest(id, body)
+            context.engineStore.edit { it[key] = SubsetLogic.cacheJson(now, response.header("ETag"), body) }
+            return manifest
         }
+    }
+
+    private fun parseManifest(id: String, body: String): RemoteSubsetManifest {
+        val json = JSONObject(body)
+        require(json.optString("id") == id) { "El manifiesto no es válido." }
+        val array = json.optJSONArray("images") ?: error("El manifiesto no es válido.")
+        return RemoteSubsetManifest(id, (0 until array.length()).map { i ->
+            val image = array.getJSONObject(i)
+            RemoteSubsetImage(image.getString("name"), image.getString("downloadUrl"))
+        })
+    }
+
+    private fun imageSha256(file: File): String = file.inputStream().buffered().use { input ->
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(64 * 1024)
+        while (true) { val read = input.read(buffer); if (read < 0) break; digest.update(buffer, 0, read) }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun cachedPrediction(file: File): Prediction? {
+        val sidecar = File(file.path + ".json")
+        if (!file.isFile || !sidecar.isFile) return null
+        return runCatching {
+            val json = JSONObject(sidecar.readText())
+            val entry = SubsetLogic.InferenceCache(json.getLong("size"), json.getString("sha256"),
+                json.getString("verdict"), json.getDouble("bcc"), json.getDouble("noBcc"))
+            if (!SubsetLogic.inferenceCacheMatches(entry, file.length(), imageSha256(file))) null
+            else Prediction(entry.verdict, maxOf(entry.bcc, entry.noBcc), entry.bcc, entry.noBcc)
+        }.getOrNull()
+    }
+
+    fun savePrediction(file: File, prediction: Prediction) {
+        JSONObject().put("size", file.length()).put("sha256", imageSha256(file)).put("verdict", prediction.verdict)
+            .put("bcc", prediction.bcc).put("noBcc", prediction.noBcc).also { File(file.path + ".json").writeText(it.toString()) }
     }
 
     /**
@@ -208,6 +274,7 @@ object NativeEngine {
      */
     fun downloadSubsetImage(context: Context, subsetId: String, index: Int, name: String, downloadUrl: String): File {
         val file = subsetImageFile(context, subsetId, index, name)
+        if (file.isFile && file.length() > 0) return file
         val url = "$SERVER${if (downloadUrl.startsWith("/")) "" else "/"}$downloadUrl"
         http.newCall(Request.Builder().url(url).get().build()).execute().use { response ->
             if (!response.isSuccessful) error("Descarga fallida (${response.code}).")
@@ -470,6 +537,12 @@ object NativeEngine {
             if (metrics != null) event.put("tp", metrics.tp).put("tn", metrics.tn).put("fp", metrics.fp).put("fn", metrics.fn)
                 .put("ta", metrics.ta).put("nfs", metrics.nfs).put("peo", metrics.peo)
         }
+        // El catálogo del grupo pasa a VALIDATED: invalida ambas cachés para que
+        // la próxima consulta lo refleje sin esperar al TTL.
+        context.engineStore.edit { prefs ->
+            prefs.remove(catalogCacheKey("EXPERIMENTAL"))
+            prefs.remove(catalogCacheKey("CONTROL"))
+        }
     }
 
     /**
@@ -511,6 +584,9 @@ object NativeEngine {
      */
     suspend fun validatePendingSubset(context: Context, historyId: Long): SubsetMetrics {
         require(canValidateSubset(context, historyId)) { "Selecciona el diagnóstico del médico para todas las imágenes." }
+        subsetEvent(context, historyId)?.optString("subsetId")?.takeIf { it.isNotBlank() }?.let {
+            File(context.cacheDir, "subsets/${it.replace(Regex("[^a-zA-Z0-9._-]"), "_")}").deleteRecursively()
+        }
         var metrics = SubsetMetrics(0, 0, 0, 0, 0.0, 0, 0.0)
         mutateSubset(context, historyId) { event ->
             val images = event.getJSONArray("images")

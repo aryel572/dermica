@@ -61,9 +61,9 @@ class SubsetLogicTest {
      * probabilidades no finitas.
      */
     @Test fun probableDiagnosisUsesProbabilityOfDisplayedClass() {
-        assertEquals("Es probable que sí se trate de carcinoma basocelular (80.0 %)",
+        assertEquals("Es probable que sí se trate de carcinoma basocelular\nConfianza de la predicción: 80.0 %",
             SubsetLogic.probableDiagnosisText("BCC", .8))
-        assertEquals("Es probable que no se trate de carcinoma basocelular (80.0 %)",
+        assertEquals("Es probable que no se trate de carcinoma basocelular\nConfianza de la predicción: 80.0 %",
             SubsetLogic.probableDiagnosisText("NO_BCC", .2, .8))
         assertEquals("Sin salida de la IA", SubsetLogic.probableDiagnosisText(null, .2))
         assertEquals("Sin salida de la IA", SubsetLogic.probableDiagnosisText("BCC", Double.NaN))
@@ -105,5 +105,39 @@ class SubsetLogicTest {
     @Test fun susScoringUsesAlternatingPolarity() {
         assertEquals(100, SubsetLogic.susScore(listOf(5,1,5,1,5,1,5,1,5,1)))
         assertEquals(0, SubsetLogic.susScore(listOf(1,5,1,5,1,5,1,5,1,5)))
+    }
+
+    /**
+     * Comprueba el ciclo completo de la caché local de catálogos: serialización
+     * con ETag, lectura, vigencia por TTL, rechazo de entradas caducadas,
+     * ausentes o corruptas y marca de tiempo futura.
+     */
+    @Test fun catalogCacheRoundTripAndTtl() {
+        val now = 1_000_000L
+        val raw = SubsetLogic.cacheJson(now, "\"etag1\"", "[{\"id\":\"subset_001\"}]")
+        val entry = SubsetLogic.parseCache(raw)
+        assertEquals("\"etag1\"", entry?.etag)
+        assertEquals("[{\"id\":\"subset_001\"}]", entry?.payload)
+        assertTrue(SubsetLogic.isCacheFresh(entry, now + 60_000, 5 * 60_000))
+        assertFalse(SubsetLogic.isCacheFresh(entry, now + 6 * 60_000, 5 * 60_000))
+        assertFalse(SubsetLogic.isCacheFresh(null, now, 1000))
+        assertFalse(SubsetLogic.isCacheFresh(entry, now - 1, 5 * 60_000))
+        assertNull(SubsetLogic.parseCache("no-json"))
+    }
+
+    @Test fun manifestCacheHonorsTtlAndInvalidation() {
+        val entry = SubsetLogic.parseCache(SubsetLogic.cacheJson(100L, "tag", """{"id":"s","images":[]}"""))
+        assertTrue(SubsetLogic.manifestFresh(entry, 200L, 600L))
+        assertFalse(SubsetLogic.manifestFresh(entry, 701L, 600L))
+        assertFalse(SubsetLogic.manifestFresh(null, 200L, 600L))
+        val invalidated: SubsetLogic.CacheEntry? = null
+        assertFalse(SubsetLogic.manifestFresh(invalidated, 200L, 600L))
+    }
+
+    @Test fun inferenceSidecarRequiresMatchingImageHashAndSize() {
+        val entry = SubsetLogic.InferenceCache(12, "abc", "BCC", .95, .05)
+        assertTrue(SubsetLogic.inferenceCacheMatches(entry, 12, "ABC"))
+        assertFalse(SubsetLogic.inferenceCacheMatches(entry, 12, "different"))
+        assertFalse(SubsetLogic.inferenceCacheMatches(entry, 13, "abc"))
     }
 }
